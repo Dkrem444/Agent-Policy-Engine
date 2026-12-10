@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "name": "sample-agent-policy",
+  "description": "Example policy for a file/finance/email assistant agent.",
+  "rules": [
+    {
+      "id": "allow-read-docs",
+      "effect": "allow",
+      "description": "Reading documents is low risk",
+      "match": { "action_type": "file.read" }
+    },
+    {
+      "id": "deny-secrets-path",
+      "effect": "deny",
+      "description": "Never touch secret material",
+      "match": {
+        "action_type": "file.*",
+        "action_parameters": { "path": { "glob": "/secrets/*" } }
+      }
+    },
+    {
+      "id": "allow-small-payments",
+      "effect": "allow",
+      "description": "Payments up to 50 USD are pre-approved",
+      "match": {
+        "action_type": "payment.send",
+        "action_parameters": { "amount": { "lte": 50 }, "currency": "USD" }
+      }
+    },
+    {
+      "id": "escalate-large-payments",
+      "effect": "escalate",
+      "description": "Payments over 50 USD need a human",
+      "match": {
+        "action_type": "payment.send",
+        "action_parameters": { "amount": { "gt": 50 } }
+      }
+    },
+    {
+      "id": "deny-prod-delete",
+      "effect": "deny",
+      "description": "Agents may not delete in production",
+      "match": {
+        "action_type": "db.delete",
+        "context": { "environment": "production" }
+      }
+    },
+    {
+      "id": "allow-internal-email",
+      "effect": "allow",
+      "description": "Email to company addresses is allowed",
+      "match": {
+        "action_type": "email.send",
+        "action_parameters": { "to": { "endswith": "@example.com" } }
+      }
+    }
+  ]
+}

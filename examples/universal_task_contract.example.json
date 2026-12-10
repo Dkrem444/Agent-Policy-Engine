@@ -1,0 +1,15 @@
+{
+  "schema_version": "1",
+  "task_id": "task-demo-001",
+  "requester": "agent:billing-bot",
+  "action_type": "payment.send",
+  "action_parameters": {
+    "amount": 120,
+    "currency": "USD",
+    "payee": "Acme Supplies"
+  },
+  "context": {
+    "environment": "production",
+    "ticket": "INV-2291"
+  }
+}

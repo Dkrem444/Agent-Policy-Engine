@@ -1,37 +1,34 @@
-"""Gate an agent's tool calls: run only if authorized, queue if escalated."""
+"""Evaluate an agent action and proceed or send it for review."""
 
-import _paths
-from _paths import SAMPLE_POLICY
+from pathlib import Path
 
-from policy_engine import PolicyEngine, ReviewQueue, TaskContract
+from policy_engine import Policy, PolicyEngine, ReviewQueue, TaskContract
 
+examples_dir = Path(__file__).resolve().parent
+policy = Policy.from_json_file(examples_dir / "sample-policy.json")
+engine = PolicyEngine(policy)
+review_queue = ReviewQueue()
 
-def send_payment(amount, currency):
-    return f"paid {amount} {currency}"
+# The agent describes its requested action as a TaskContract.
+task = TaskContract(
+    task_id="agent-task-001",
+    action="read",
+    action_details={
+        "user": {"role": "reader", "suspended": False},
+        "document": {"classification": "restricted"},
+    },
+)
 
+# The agent only proceeds when the policy authorizes the task.
+result = task.evaluate(engine)
+if result.status == "authorized":
+    print("Agent may proceed with the action.")
+elif result.status == "review_required":
+    review_queue.add(result)
+    print("Agent paused; request sent to ReviewQueue.")
+else:
+    print("Agent stopped; request was denied.")
 
-TOOLS = {"payment.send": send_payment}
-
-
-def run_agent_action(engine, queue, requester, action_type, **params):
-    """The pattern: ask the engine first; act only on 'authorized'."""
-    contract = TaskContract(requester=requester, action_type=action_type, action_parameters=params)
-    result = queue.evaluate_and_submit(engine, contract)
-    if result.authorized:
-        return TOOLS[action_type](**params)
-    if result.blocked:
-        return f"BLOCKED: {result.reason}"
-    return f"WAITING FOR REVIEW: {result.reason}"
-
-
-def main() -> None:
-    engine = PolicyEngine.from_file(SAMPLE_POLICY)
-    queue = ReviewQueue()
-    print(run_agent_action(engine, queue, "agent:billing", "payment.send", amount=25, currency="USD"))
-    print(run_agent_action(engine, queue, "agent:billing", "payment.send", amount=900, currency="USD"))
-    print(run_agent_action(engine, queue, "agent:billing", "file.read", path="/secrets/db"))
-    print(f"pending reviews: {len(queue.list('pending'))}")
-
-
-if __name__ == "__main__":
-    main()
+print(f"Decision: {result.decision}")
+print(f"Task status: {result.status}")
+print(f"Tasks in ReviewQueue: {len(review_queue)}")

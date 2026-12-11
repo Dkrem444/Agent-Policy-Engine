@@ -1,0 +1,40 @@
+{
+  "name": "document-access",
+  "version": "1.0",
+  "rules": [
+    {
+      "id": "block-suspended-users",
+      "outcome": "deny",
+      "reason": "suspended_user",
+      "when": {
+        "user.suspended": true
+      }
+    },
+    {
+      "id": "review-restricted-documents",
+      "outcome": "escalate",
+      "reason": "restricted_document_requires_review",
+      "when": {
+        "document.classification": "restricted"
+      }
+    },
+    {
+      "id": "admins-can-read",
+      "outcome": "allow",
+      "reason": "admin_read_access",
+      "when": {
+        "user.role": "admin",
+        "action": "read"
+      }
+    },
+    {
+      "id": "readers-can-read",
+      "outcome": "allow",
+      "reason": "reader_read_access",
+      "when": {
+        "user.role": "reader",
+        "action": "read"
+      }
+    }
+  ]
+}

@@ -1,130 +1,136 @@
 # policy-engine
 
-A small, embeddable **three-state policy engine** for controlling AI agent actions.
-Every decision is **`allow`**, **`deny`** or **`escalate`**, and every decision comes with
-**evidence**: the matched rule IDs, the policy version, and a trace of every rule checked.
-**Unmatched requests always escalate** — there is no silent allow.
+This engine checks request details against an ordered policy and records the
+decision. Rules use exact-value checks, such as whether `user.role` is
+`"reader"`.
 
-It also ships a **review queue** and a **rule-proposal loop**: a human reviews an escalated
-task, can propose a formal rule from that review, and only an explicit *apply* step turns the
-proposal into a **new policy version**. Reviews never change the active policy on their own.
+## Current Status
 
-- Pure Python 3.11+, **zero runtime dependencies**
-- Immutable, versioned policies loaded from JSON and validated
-- Deterministic conflict handling: `deny > escalate > allow`
-- JSON-serialisable requests, results and evidence
-- CLI: `policy-engine` and `python -m policy_engine`
+- **Policy Engine** evaluates ordered rules and returns `allow`, `deny`, or
+  `escalate`, with the reason and evidence.
+- **TaskContract** packages a task ID, requested action, and details, then asks
+  the Policy Engine to evaluate them. It returns the decision with a task
+  status: `authorized`, `blocked`, or `review_required`.
+- **ReviewQueue** stores `TaskResult` items whose status is `review_required`.
+- **RuleProposal** records a human's suggested policy rule from a queued item;
+  it does not apply the suggestion.
 
-## Install
+**How they connect:** A `TaskContract` sends its action and details to the
+Policy Engine. The engine’s decision becomes a `TaskResult`. If its status is
+`review_required`, that result can be added to the `ReviewQueue`.
+A human can create a `RuleProposal` from the queued item and review it
+separately.
 
-```bash
-git clone https://github.com/Dkrem444/Agent-Policy-Engine
-cd Agent-Policy-Engine
-pip install -e .          # optional: examples and tests also run straight from a clone
-```
+The **AgentAction example** demonstrates this flow: an agent proceeds only
+when authorized, sends escalated tasks to the `ReviewQueue`, and stops denied
+tasks.
 
-## Quick start
+## Outcomes
 
-```python
-from policy_engine import PolicyEngine, TaskContract, ReviewQueue
+- **allow** — a matching rule permits the request.
+- **deny** — a matching rule blocks it.
+- **escalate** — a matching rule requests review, or no rule matches.
 
-engine = PolicyEngine.from_file("examples/sample-policy.json")
-queue = ReviewQueue()
+When no rule matches, the engine escalates instead of guessing. An uncovered
+case should not be silently approved or rejected.
 
-contract = TaskContract(
-    requester="agent:billing-bot",
-    action_type="payment.send",
-    action_parameters={"amount": 500, "currency": "USD"},
-)
-result = queue.evaluate_and_submit(engine, contract)   # queues it only if it escalates
+## Decision record
 
-print(result.status)     # review_required
-print(result.decision)   # escalate
-print(result.reason)     # Escalated by rule(s) escalate-large-payments: ...
-print(result.evidence.policy_version, result.evidence.matched_rule_ids)
-```
+Every decision includes:
 
-| Engine decision | Task status        | Meaning                              |
-|-----------------|--------------------|--------------------------------------|
-| `allow`         | `authorized`       | Agent may proceed                    |
-| `deny`          | `blocked`          | Agent must not proceed               |
-| `escalate`      | `review_required`  | A human must decide (also: no match) |
-
-### Policy format
-
-```json
-{
-  "version": 1,
-  "name": "my-policy",
-  "rules": [
-    {"id": "deny-prod-delete", "effect": "deny", "description": "No prod deletes",
-     "match": {"action_type": "db.delete", "context": {"environment": "production"}}}
-  ]
-}
-```
-
-`match` may contain `requester`, `action_type` (glob string or list of globs),
-`action_parameters` and `context` (key → literal, or operator object with `eq ne in not_in gt
-gte lt lte contains startswith endswith glob exists`). Dotted keys reach into nested objects.
-All clauses in a rule must hold. See `examples/sample-policy.json`.
-
-### Command line
-
-```bash
-policy-engine evaluate --policy examples/sample-policy.json \
-                       --request examples/universal_task_contract.example.json
-policy-engine evaluate --policy ... --request ... --exit-code   # 0 allow, 2 deny, 3 escalate
-policy-engine validate --policy examples/sample-policy.json
-python -m policy_engine evaluate --policy ... --request -        # request from stdin
-```
-
-Errors go to stderr with exit status 1.
+- `outcome` and `reason`
+- `matched_rule_ids` — one rule ID, or an empty list when no rule matched
+- `policy_version` and policy name
+- `evidence` — the rules checked and each condition's expected value, actual
+  value, whether the field was present, and whether it matched
 
 ## Run the examples
 
-```bash
-python examples/run_examples.py            # decisions for a handful of requests
-python examples/task_contract_example.py   # TaskContract / TaskResult and JSON round-trip
-python examples/review_queue_example.py    # escalate -> review -> propose -> accept -> apply
-python examples/agent_action_example.py    # gating an agent's tool calls
-```
-
-`examples/universal_task_contract.json` is a JSON Schema that external agents can use to
-submit task contracts; `universal_task_contract.example.json` is a valid instance.
-
-## Run the tests
+From the `policy-engine` folder:
 
 ```bash
-python -m unittest discover -s tests       # no dependencies needed
-# or, if you have pytest:
-pytest
+PYTHONPATH=src python3 examples/run_examples.py
 ```
 
-The tests cover allow / deny / escalate, unmatched escalation, evidence and trace, versioning,
-conflicts, invalid input, the CLI, the queue rejecting non-escalated tasks, and proposals not
-mutating the active policy.
+The script loads `examples/sample-policy.json` and prints one allow, one deny,
+and one escalate decision.
 
-## Project layout
+## Evaluate an agent task
 
+`TaskContract` packages a task ID, requested action, and action details. Its
+`evaluate()` method sends those details to the policy engine and returns the
+decision, evidence, policy version, and task status: `authorized`, `blocked`,
+or `review_required`.
+
+Run the one-task example with:
+
+```bash
+PYTHONPATH=src python3 examples/task_contract_example.py
 ```
-src/policy_engine/   engine.py  task_contract.py  review_queue.py  cli.py  __init__.py  __main__.py
-examples/            sample-policy.json, runnable examples, universal task contract schema + example
-tests/               test_engine.py  test_task_contract.py  test_review_queue.py
-PROJECT_SUMMARY.md   plain-language overview
-DESIGN_NOTES.md      design decisions
+
+## Agent action example
+
+`agent_action_example.py` shows an agent creating and evaluating a
+`TaskContract`. The agent proceeds only when authorized; an escalated task is
+sent to the `ReviewQueue`, and a denied task is stopped.
+
+Run it with:
+
+```bash
+PYTHONPATH=src python3 examples/agent_action_example.py
 ```
 
-## Current status
+## Universal Task Contract
 
-Version 0.1.0 — early but complete for its scope: engine, task contract, in-memory review queue,
-proposal loop, CLI, examples and tests all work together.
+`examples/universal_task_contract.json` shows a portable request format with a
+request ID, requester identity, action type, action parameters, and context. Its
+`expected_decision_response_format` describes the response fields: task status,
+decision, reason, matched rule IDs, policy version, policy name, and evidence.
 
-Known limitations (deliberate for now):
-- The review queue and proposals are **in-memory only**; persistence is up to the embedding app.
-- Policies are append-only through proposals (no rule edit/removal workflow yet).
-- No authentication of requesters or reviewers; `requester` / `reviewer` are caller-supplied labels.
-- Rule matching is intentionally simple (no regexes, no cross-field expressions).
+The Python example defines `UniversalTaskContract` and `DecisionResponse`
+dataclasses. It loads the JSON request, adapts it to the existing `TaskContract`,
+and prints the decision response. An agent should proceed only for
+`authorized`, stop for `blocked`, and send `review_required` results to
+`ReviewQueue`.
 
-## License
+Run the example from the `policy-engine` folder:
 
-MIT — see [LICENSE](LICENSE).
+```bash
+PYTHONPATH=src python3 examples/universal_task_contract_example.py
+```
+
+## Queue tasks for review
+
+`ReviewQueue` stores evaluated tasks with status `review_required` and rejects
+tasks with any other status. It keeps tasks in memory and preserves their
+arrival order.
+
+Run an example that escalates one task and adds it to the queue:
+
+```bash
+PYTHONPATH=src python3 examples/review_queue_example.py
+```
+
+## Propose a rule after review
+
+A human can create a `RuleProposal` from a task in `ReviewQueue`. The proposal
+keeps the original decision, exact-match conditions, a proposed effect
+(`allow`, `deny`, or `escalate`), and a reason.
+
+The proposal is only a record for review. It does not modify or reload the
+active policy. A human can also reject a proposal with a reason; rejection
+records the review outcome and leaves the active policy unchanged. Any policy
+update must be a separate human decision.
+
+Run the example that creates and rejects a proposal with:
+
+```bash
+PYTHONPATH=src python3 examples/rule_proposal_example.py
+```
+
+## Download or export
+
+In Replit, use the three-dot menu above the file tree and select **Download as
+zip** to export the project. The `policy-engine` folder is self-contained: it
+includes its `pyproject.toml`, source, examples, tests, and README. It requires
+Python 3.11 or newer and has no runtime dependencies.

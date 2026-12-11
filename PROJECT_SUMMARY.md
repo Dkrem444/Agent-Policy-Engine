@@ -1,53 +1,65 @@
 # Project Summary
 
-**policy-engine** answers one question for an AI agent: *"May I do this?"* The answer is always one of
-three things — **allow**, **deny**, or **escalate** (ask a human) — and it always comes with the reasons.
+## Components
 
-## The three components
-
-### 1. Policy Engine (`engine.py`)
-A numbered (versioned) list of rules. Each rule says "if a request looks like *this*, the answer is
-*allow / deny / escalate*." The engine checks **every** rule against a request and writes down what it
-found (the *trace*). If several rules match and disagree, the strictest wins:
-**deny beats escalate beats allow**. If **nothing** matches, the answer is **escalate** — the engine never
-says yes just because nobody wrote a rule.
-
-Every answer carries *evidence*: the policy version, which rules matched, which rules decided, and the
-trace of all rules checked.
-
-### 2. TaskContract (`task_contract.py`)
-The standard envelope for a request: **who** is asking (`requester`), **what** they want to do
-(`action_type`), the details (`action_parameters`), and the situation (`context`). The engine's answer
-comes back as a *result* with a plain status:
-
-| Engine says | Result status     |
-|-------------|-------------------|
-| allow       | `authorized`      |
-| deny        | `blocked`         |
-| escalate    | `review_required` |
-
-Both sides convert to and from JSON, so agents written in any language can use them
-(`examples/universal_task_contract.json` is the JSON Schema).
-
-### 3. ReviewQueue (`review_queue.py`)
-A waiting room for tasks the engine escalated. It **refuses** anything that wasn't escalated. A human
-reviewer looks at each item and resolves it (allow or deny, with a note). From a finished review they
-can **propose a rule** so the same situation doesn't need a human next time.
+- **Policy Engine** checks request details against an ordered policy and returns
+  `allow`, `deny`, or `escalate`. Decisions include the reason, matched rule
+  IDs, policy version, and evidence. Requests that match no rule escalate.
+- **TaskContract** describes an agent's requested action and details, sends
+  them to the Policy Engine, and returns the decision with a task status:
+  `authorized`, `blocked`, or `review_required`.
+- **ReviewQueue** stores evaluated task results that need review, keeping them
+  in the order they were added.
+- **RuleProposal** records a human's suggested policy rule from a queued
+  decision. It does not apply the suggestion.
 
 ## How they connect
 
-```
- agent ──TaskContract──▶ PolicyEngine ──▶ TaskResult
-                                            │ authorized → agent proceeds
-                                            │ blocked    → agent stops
-                                            └ review_required → ReviewQueue
-                                                                   │ human resolves
-                                                                   ▼
-                                                            rule proposal (stored separately)
-                                                                   │ accept, then explicit apply
-                                                                   ▼
-                                                      NEW policy version (old one untouched)
-```
+A TaskContract sends its action and details to the Policy Engine. The resulting
+decision is returned as a task result. When that result has status
+`review_required`, it can be added to the ReviewQueue. A human can then create
+a RuleProposal from that item for separate review.
 
-The important safety property: **a review or a proposal never changes the live policy.** Only the explicit
-apply step produces a new policy version, and the application decides when to start using it.
+## Current status
+
+The project includes the four working components, example policies and scripts,
+and tests for the engine, task contract, review queue, and rule proposals. It targets Python
+3.11 or newer and has no runtime dependencies. The AgentAction example
+demonstrates an agent proceeding when authorized or routing an escalated task
+to review. The Universal Task Contract examples show a portable request shape
+and the decision response format, then adapt a request for evaluation.
+
+## Key files
+
+- `src/policy_engine/engine.py` — policy and rule validation, evaluation, and
+  decision evidence.
+- `src/policy_engine/task_contract.py` — task request and evaluated task result.
+- `src/policy_engine/review_queue.py` — in-memory queue for tasks requiring
+  review.
+- `src/policy_engine/rule_proposal.py` — human-authored, non-applying policy
+  proposals.
+- `src/policy_engine/cli.py` — command-line entry point.
+- `src/policy_engine/__init__.py` — package exports.
+- `src/policy_engine/__main__.py` — enables running the package with Python.
+- `examples/sample-policy.json` — policy used by the main example.
+- `examples/run_examples.py` — prints allow, deny, and escalate decisions.
+- `examples/task_contract_example.py` — demonstrates evaluating one task.
+- `examples/agent_action_example.py` — demonstrates an agent proceeding after
+  authorization or routing an escalated task to review.
+- `examples/universal_task_contract.json` — sample request fields and expected
+  decision response format.
+- `examples/universal_task_contract_example.py` — dataclasses and a runnable
+  example that evaluates the universal request.
+- `examples/review_queue_example.py` — demonstrates escalating and queuing a
+  task for review.
+- `examples/rule_proposal_example.py` — demonstrates creating and rejecting a
+  proposal while leaving the active policy unchanged.
+- `examples/document-access.json` — another sample policy.
+- `tests/test_engine.py` — policy validation and decision tests.
+- `tests/test_task_contract.py` — task evaluation and status tests.
+- `tests/test_review_queue.py` — review queue behavior tests.
+- `tests/test_rule_proposal.py` — proposal creation and validation tests.
+- `pyproject.toml` — package metadata, Python requirement, and console command.
+- `README.md` — project overview and instructions for running the examples.
+- `DESIGN_NOTES.md` — system boundaries, escalation rationale, review loop, and
+  key risks.

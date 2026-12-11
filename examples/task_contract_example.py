@@ -1,35 +1,22 @@
-"""Build a TaskContract, evaluate it, and round-trip it through JSON."""
+"""Evaluate one sample agent task through the policy engine."""
 
-import _paths
-from _paths import HERE, SAMPLE_POLICY
+import json
+from pathlib import Path
 
-from policy_engine import PolicyEngine, TaskContract, TaskResult
+from policy_engine import Policy, PolicyEngine, TaskContract
 
+examples_dir = Path(__file__).resolve().parent
+policy = Policy.from_json_file(examples_dir / "sample-policy.json")
+engine = PolicyEngine(policy)
 
-def main() -> None:
-    engine = PolicyEngine.from_file(SAMPLE_POLICY)
+task = TaskContract(
+    task_id="task-001",
+    action="read",
+    action_details={
+        "user": {"role": "reader", "suspended": False},
+        "document": {"classification": "public"},
+    },
+)
 
-    contract = TaskContract(
-        requester="agent:billing-bot",
-        action_type="payment.send",
-        action_parameters={"amount": 20, "currency": "USD"},
-    )
-    result = contract.evaluate(engine)
-    print(f"{contract.task_id}: status={result.status} decision={result.decision}")
-    print("reason:", result.reason)
-
-    # JSON round-trip.
-    assert TaskContract.from_json(contract.to_json()) == contract
-    assert TaskResult.from_json(result.to_json()) == result
-    print("JSON round-trip OK")
-
-    # The universal example file for external agents.
-    text = (HERE / "universal_task_contract.example.json").read_text()
-    external = TaskContract.from_json(text)
-    ext_result = external.evaluate(engine)
-    print(f"{external.task_id}: status={ext_result.status} (rules {list(ext_result.evidence.matched_rule_ids)})")
-    assert ext_result.status == "review_required"  # $120 > $50
-
-
-if __name__ == "__main__":
-    main()
+result = task.evaluate(engine)
+print(json.dumps(result.to_dict(), indent=2))

@@ -1,77 +1,30 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/Dkrem444/Agent-Policy-Engine/examples/universal_task_contract.json",
-  "title": "Universal Task Contract",
-  "description": "The request an external agent submits to the policy engine. The engine answers with a task result whose status is authorized, blocked or review_required.",
-  "type": "object",
-  "required": ["requester", "action_type"],
-  "additionalProperties": false,
-  "properties": {
-    "schema_version": {
-      "const": "1",
-      "description": "Contract schema version. Optional; defaults to \"1\"."
-    },
-    "task_id": {
-      "type": "string",
-      "minLength": 1,
-      "description": "Caller-chosen unique id. Optional; generated if omitted."
-    },
-    "requester": {
-      "type": "string",
-      "minLength": 1,
-      "description": "Who (agent or user) is asking, e.g. \"agent:billing-bot\"."
-    },
-    "action_type": {
-      "type": "string",
-      "minLength": 1,
-      "description": "Dotted action name, e.g. \"payment.send\" or \"file.read\"."
-    },
-    "action_parameters": {
-      "type": "object",
-      "description": "Parameters of the action (free-form JSON object).",
-      "default": {}
-    },
-    "context": {
-      "type": "object",
-      "description": "Situational facts such as environment, ticket id, user role (free-form JSON object).",
-      "default": {}
+  "request_id": "request-001",
+  "requester": {
+    "id": "agent-42",
+    "type": "agent"
+  },
+  "action_type": "read",
+  "action_parameters": {
+    "document": {
+      "classification": "restricted"
     }
   },
-  "$defs": {
-    "task_result": {
-      "title": "Task Result (response)",
-      "type": "object",
-      "required": ["task_id", "status", "decision", "reason", "evidence"],
-      "properties": {
-        "schema_version": { "const": "1" },
-        "task_id": { "type": "string" },
-        "status": { "enum": ["authorized", "blocked", "review_required"] },
-        "decision": { "enum": ["allow", "deny", "escalate"] },
-        "reason": { "type": "string" },
-        "evidence": {
-          "type": "object",
-          "required": ["policy_version", "matched_rule_ids", "trace"],
-          "properties": {
-            "policy_version": { "type": "integer", "minimum": 1 },
-            "matched_rule_ids": { "type": "array", "items": { "type": "string" } },
-            "deciding_rule_ids": { "type": "array", "items": { "type": "string" } },
-            "default_applied": { "type": "boolean" },
-            "trace": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "required": ["rule_id", "effect", "matched"],
-                "properties": {
-                  "rule_id": { "type": "string" },
-                  "effect": { "enum": ["allow", "deny", "escalate"] },
-                  "matched": { "type": "boolean" },
-                  "details": { "type": "array", "items": { "type": "string" } }
-                }
-              }
-            }
-          }
-        }
-      }
+  "context": {
+    "user": {
+      "id": "user-001",
+      "role": "reader",
+      "suspended": false
     }
+  },
+  "expected_decision_response_format": {
+    "task_id": "string",
+    "status": ["authorized", "blocked", "review_required"],
+    "decision": ["allow", "deny", "escalate"],
+    "reason": "string",
+    "matched_rule_ids": ["string"],
+    "policy_version": "string",
+    "policy": "string",
+    "evidence": "object"
   }
 }

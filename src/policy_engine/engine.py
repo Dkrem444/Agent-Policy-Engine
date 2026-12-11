@@ -1,571 +1,223 @@
-"""Three-state policy engine: allow, deny or escalate, always with evidence.
-
-Design summary (see DESIGN_NOTES.md for the long version):
-
-* A :class:`Policy` is an immutable, versioned table of :class:`Rule` objects.
-* :meth:`PolicyEngine.evaluate` checks *every* rule (no short-circuit), records
-  an evaluation trace, then resolves conflicts deterministically:
-  ``deny`` beats ``escalate`` beats ``allow``.
-* If no rule matches, the decision is ``escalate``. There is never a silent allow.
-* Policies never change in place. New rules produce a *new* ``Policy`` with
-  ``version + 1`` (see :meth:`Policy.with_rule`).
-"""
+"""Simple, versioned policy evaluation with explainable decisions."""
 
 from __future__ import annotations
 
-import fnmatch
 import json
-import re
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Literal
 
-ALLOW = "allow"
-DENY = "deny"
-ESCALATE = "escalate"
-
-#: The only three outcomes the engine can produce.
-DECISIONS = (ALLOW, DENY, ESCALATE)
-
-#: Conflict resolution order, strongest first.
-CONFLICT_ORDER = (DENY, ESCALATE, ALLOW)
-CONFLICT_RESOLUTION = "deny > escalate > allow"
-
-_RULE_KEYS = {"id", "description", "effect", "match"}
-_POLICY_KEYS = {"version", "name", "description", "rules"}
-_MATCH_KEYS = {"requester", "action_type", "action_parameters", "context"}
-_OPERATORS = {
-    "eq", "ne", "in", "not_in", "gt", "gte", "lt", "lte",
-    "contains", "startswith", "endswith", "glob", "exists",
-}
-_RULE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
-_MISSING = object()
+Outcome = Literal["allow", "deny", "escalate"]
+_OUTCOMES = {"allow", "deny", "escalate"}
 
 
-class PolicyEngineError(Exception):
-    """Base class for all errors raised by this package."""
+class PolicyValidationError(ValueError):
+    """Raised when policy data does not follow the supported format."""
 
 
-class PolicyValidationError(PolicyEngineError, ValueError):
-    """The policy document is malformed."""
-
-
-class RequestValidationError(PolicyEngineError, ValueError):
-    """The request / task contract is malformed."""
-
-
-# --------------------------------------------------------------------------
-# Evidence
-# --------------------------------------------------------------------------
-
-@dataclass(frozen=True)
-class TraceEntry:
-    """One rule checked during evaluation and whether it matched."""
-
-    rule_id: str
-    effect: str
-    matched: bool
-    details: tuple[str, ...] = ()
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "rule_id": self.rule_id,
-            "effect": self.effect,
-            "matched": self.matched,
-            "details": list(self.details),
-        }
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "TraceEntry":
-        return cls(
-            rule_id=data["rule_id"],
-            effect=data["effect"],
-            matched=bool(data["matched"]),
-            details=tuple(data.get("details", ())),
-        )
-
-
-@dataclass(frozen=True)
-class Evidence:
-    """Everything needed to audit a decision."""
-
-    policy_version: int
-    matched_rule_ids: tuple[str, ...]
-    deciding_rule_ids: tuple[str, ...]
-    trace: tuple[TraceEntry, ...]
-    default_applied: bool = False
-    conflict: bool = False
-    conflict_resolution: str = CONFLICT_RESOLUTION
-    policy_name: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "policy_version": self.policy_version,
-            "policy_name": self.policy_name,
-            "matched_rule_ids": list(self.matched_rule_ids),
-            "deciding_rule_ids": list(self.deciding_rule_ids),
-            "default_applied": self.default_applied,
-            "conflict": self.conflict,
-            "conflict_resolution": self.conflict_resolution,
-            "trace": [t.to_dict() for t in self.trace],
-        }
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "Evidence":
-        return cls(
-            policy_version=data["policy_version"],
-            matched_rule_ids=tuple(data.get("matched_rule_ids", ())),
-            deciding_rule_ids=tuple(data.get("deciding_rule_ids", ())),
-            trace=tuple(TraceEntry.from_dict(t) for t in data.get("trace", ())),
-            default_applied=bool(data.get("default_applied", False)),
-            conflict=bool(data.get("conflict", False)),
-            conflict_resolution=data.get("conflict_resolution", CONFLICT_RESOLUTION),
-            policy_name=data.get("policy_name"),
-        )
-
-
-@dataclass(frozen=True)
-class Decision:
-    """The engine's answer: one of allow / deny / escalate, plus evidence."""
-
-    decision: str
-    reason: str
-    evidence: Evidence
-
-    def __post_init__(self) -> None:
-        if self.decision not in DECISIONS:
-            raise ValueError(f"decision must be one of {DECISIONS}, got {self.decision!r}")
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "decision": self.decision,
-            "reason": self.reason,
-            "evidence": self.evidence.to_dict(),
-        }
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "Decision":
-        return cls(
-            decision=data["decision"],
-            reason=data["reason"],
-            evidence=Evidence.from_dict(data["evidence"]),
-        )
-
-
-# --------------------------------------------------------------------------
-# Policy and rules
-# --------------------------------------------------------------------------
-
-def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
-
-
-def _validate_pattern(value: Any, where: str) -> None:
-    ok = isinstance(value, str) and value != ""
-    if isinstance(value, list):
-        ok = len(value) > 0 and all(isinstance(v, str) and v != "" for v in value)
-    if not ok:
+def _read_outcome(value: Any, location: str) -> Outcome:
+    if not isinstance(value, str) or value not in _OUTCOMES:
         raise PolicyValidationError(
-            f"{where} must be a non-empty string (glob) or a non-empty list of strings"
+            f"{location} must be 'allow', 'deny', or 'escalate'."
         )
+    return value
 
 
-def _validate_condition(cond: Any, where: str) -> None:
-    if isinstance(cond, dict):
-        if not cond:
-            raise PolicyValidationError(f"{where}: operator object must not be empty")
-        for op, operand in cond.items():
-            if op not in _OPERATORS:
-                raise PolicyValidationError(
-                    f"{where}: unknown operator {op!r} (allowed: {sorted(_OPERATORS)})"
-                )
-            if op in ("in", "not_in") and not isinstance(operand, list):
-                raise PolicyValidationError(f"{where}: {op!r} needs a list")
-            if op in ("gt", "gte", "lt", "lte") and not _is_number(operand):
-                raise PolicyValidationError(f"{where}: {op!r} needs a number")
-            if op in ("startswith", "endswith", "glob") and not isinstance(operand, str):
-                raise PolicyValidationError(f"{where}: {op!r} needs a string")
-            if op == "exists" and not isinstance(operand, bool):
-                raise PolicyValidationError(f"{where}: 'exists' needs a boolean")
-    elif isinstance(cond, list):
-        raise PolicyValidationError(
-            f"{where}: use {{\"in\": [...]}} instead of a bare list"
-        )
-
-
-def _validate_match(match: Any, where: str) -> None:
-    if not isinstance(match, dict):
-        raise PolicyValidationError(f"{where} must be an object")
-    unknown = set(match) - _MATCH_KEYS
-    if unknown:
-        raise PolicyValidationError(
-            f"{where} has unknown keys {sorted(unknown)} (allowed: {sorted(_MATCH_KEYS)})"
-        )
-    for key in ("requester", "action_type"):
-        if key in match:
-            _validate_pattern(match[key], f"{where}.{key}")
-    for key in ("action_parameters", "context"):
-        if key in match:
-            section = match[key]
-            if not isinstance(section, dict):
-                raise PolicyValidationError(f"{where}.{key} must be an object")
-            for path, cond in section.items():
-                if not isinstance(path, str) or not path:
-                    raise PolicyValidationError(f"{where}.{key} has an invalid key {path!r}")
-                _validate_condition(cond, f"{where}.{key}[{path!r}]")
+def _read_field(context: Mapping[str, Any], path: str) -> tuple[bool, Any]:
+    """Read a dot-separated field path, preserving whether it was present."""
+    current: Any = context
+    for part in path.split("."):
+        if not isinstance(current, Mapping) or part not in current:
+            return False, None
+        current = current[part]
+    return True, current
 
 
 @dataclass(frozen=True)
 class Rule:
-    """A single policy rule: if ``match`` fits the request, ``effect`` applies."""
+    """One ordered rule with exact-value conditions."""
 
-    id: str
-    effect: str
-    match: Mapping[str, Any] = field(default_factory=dict)
-    description: str = ""
+    rule_id: str
+    outcome: Outcome
+    conditions: Mapping[str, Any]
+    reason: str
 
     def __post_init__(self) -> None:
-        if not isinstance(self.id, str) or not _RULE_ID_RE.match(self.id):
-            raise PolicyValidationError(
-                f"rule id {self.id!r} must match {_RULE_ID_RE.pattern}"
-            )
-        if self.effect not in DECISIONS:
-            raise PolicyValidationError(
-                f"rule {self.id!r}: effect must be one of {DECISIONS}, got {self.effect!r}"
-            )
-        if not isinstance(self.description, str):
-            raise PolicyValidationError(f"rule {self.id!r}: description must be a string")
-        _validate_match(self.match, f"rule {self.id!r} match")
+        # Keep the three-outcome contract even when callers build rules directly.
+        _read_outcome(self.outcome, f"Rule '{self.rule_id}' 'outcome'")
 
-    @classmethod
-    def from_dict(cls, data: Any) -> "Rule":
-        if not isinstance(data, Mapping):
-            raise PolicyValidationError("each rule must be an object")
-        unknown = set(data) - _RULE_KEYS
-        if unknown:
-            raise PolicyValidationError(
-                f"rule has unknown keys {sorted(unknown)} (allowed: {sorted(_RULE_KEYS)})"
-            )
-        for required in ("id", "effect"):
-            if required not in data:
-                raise PolicyValidationError(f"rule is missing required key {required!r}")
-        return cls(
-            id=data["id"],
-            effect=data["effect"],
-            match=data.get("match", {}),
-            description=data.get("description", ""),
-        )
+    def evaluate(self, context: Mapping[str, Any]) -> tuple[bool, dict[str, Any]]:
+        """Return whether this rule matches and evidence for every condition."""
+        condition_evidence = []
+        matched = True
 
-    def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {"id": self.id, "effect": self.effect}
-        if self.description:
-            out["description"] = self.description
-        out["match"] = json.loads(json.dumps(self.match))
-        return out
+        for path, expected in self.conditions.items():
+            present, actual = _read_field(context, path)
+            condition_matches = present and actual == expected
+            condition_evidence.append(
+                {
+                    "path": path,
+                    "expected": expected,
+                    "present": present,
+                    "actual": actual,
+                    "matched": condition_matches,
+                }
+            )
+            matched = matched and condition_matches
+
+        return matched, {
+            "rule_id": self.rule_id,
+            "matched": matched,
+            "conditions": condition_evidence,
+        }
+
+    def matches(self, context: Mapping[str, Any]) -> bool:
+        """Check this rule without returning its evidence."""
+        return self.evaluate(context)[0]
 
 
 @dataclass(frozen=True)
 class Policy:
-    """An immutable, versioned rule table."""
+    """A validated, versioned policy with ordered rules."""
 
-    version: int
-    rules: tuple[Rule, ...] = ()
-    name: str | None = None
-    description: str = ""
+    name: str
+    version: str
+    rules: tuple[Rule, ...]
 
     def __post_init__(self) -> None:
-        if not isinstance(self.version, int) or isinstance(self.version, bool) or self.version < 1:
-            raise PolicyValidationError("policy version must be an integer >= 1")
-        seen: set[str] = set()
-        for rule in self.rules:
-            if not isinstance(rule, Rule):
-                raise PolicyValidationError("policy rules must be Rule instances")
-            if rule.id in seen:
-                raise PolicyValidationError(f"duplicate rule id {rule.id!r}")
-            seen.add(rule.id)
+        # Decisions must always carry a real policy version.
+        if not isinstance(self.version, str) or not self.version.strip():
+            raise PolicyValidationError("Policy 'version' must be a non-empty string.")
 
-    # -- construction -----------------------------------------------------
     @classmethod
-    def from_dict(cls, data: Any) -> "Policy":
+    def from_mapping(cls, data: Any) -> Policy:
         if not isinstance(data, Mapping):
-            raise PolicyValidationError("policy must be a JSON object")
-        unknown = set(data) - _POLICY_KEYS
+            raise PolicyValidationError("Policy must be a JSON object.")
+
+        unknown = set(data) - {"name", "version", "rules"}
         if unknown:
-            raise PolicyValidationError(
-                f"policy has unknown keys {sorted(unknown)} (allowed: {sorted(_POLICY_KEYS)})"
-            )
-        if "version" not in data:
-            raise PolicyValidationError("policy is missing required key 'version'")
-        rules = data.get("rules", [])
-        if not isinstance(rules, list):
-            raise PolicyValidationError("policy 'rules' must be a list")
+            fields = ", ".join(sorted(map(str, unknown)))
+            raise PolicyValidationError(f"Unknown policy field(s): {fields}.")
+
         name = data.get("name")
-        if name is not None and not isinstance(name, str):
-            raise PolicyValidationError("policy 'name' must be a string")
-        description = data.get("description", "")
-        if not isinstance(description, str):
-            raise PolicyValidationError("policy 'description' must be a string")
-        return cls(
-            version=data["version"],
-            rules=tuple(Rule.from_dict(r) for r in rules),
-            name=name,
-            description=description,
-        )
+        if not isinstance(name, str) or not name.strip():
+            raise PolicyValidationError("Policy 'name' must be a non-empty string.")
 
-    @classmethod
-    def from_json(cls, text: str) -> "Policy":
-        try:
-            data = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise PolicyValidationError(f"policy is not valid JSON: {exc}") from exc
-        return cls.from_dict(data)
+        version = data.get("version")
+        if not isinstance(version, str) or not version.strip():
+            raise PolicyValidationError("Policy 'version' must be a non-empty string.")
 
-    @classmethod
-    def load(cls, path: str | Path) -> "Policy":
-        try:
-            text = Path(path).read_text(encoding="utf-8")
-        except OSError as exc:
-            raise PolicyValidationError(f"cannot read policy file {path}: {exc}") from exc
-        return cls.from_json(text)
+        raw_rules = data.get("rules")
+        if not isinstance(raw_rules, list):
+            raise PolicyValidationError("Policy 'rules' must be a list.")
 
-    # -- serialisation ----------------------------------------------------
-    def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {"version": self.version}
-        if self.name is not None:
-            out["name"] = self.name
-        if self.description:
-            out["description"] = self.description
-        out["rules"] = [r.to_dict() for r in self.rules]
-        return out
+        rules: list[Rule] = []
+        seen_ids: set[str] = set()
+        for index, raw_rule in enumerate(raw_rules):
+            location = f"Rule at index {index}"
+            if not isinstance(raw_rule, Mapping):
+                raise PolicyValidationError(f"{location} must be a JSON object.")
 
-    def to_json(self, indent: int | None = 2) -> str:
-        return json.dumps(self.to_dict(), indent=indent)
+            unknown_fields = set(raw_rule) - {"id", "outcome", "reason", "when"}
+            if unknown_fields:
+                fields = ", ".join(sorted(map(str, unknown_fields)))
+                raise PolicyValidationError(f"{location} has unknown field(s): {fields}.")
 
-    # -- versioning -------------------------------------------------------
-    def get_rule(self, rule_id: str) -> Rule | None:
-        for rule in self.rules:
-            if rule.id == rule_id:
-                return rule
-        return None
+            rule_id = raw_rule.get("id")
+            if not isinstance(rule_id, str) or not rule_id.strip():
+                raise PolicyValidationError(f"{location} 'id' must be a non-empty string.")
+            if rule_id in seen_ids:
+                raise PolicyValidationError(f"Rule ID '{rule_id}' is duplicated.")
+            seen_ids.add(rule_id)
 
-    def with_rule(self, rule: Rule) -> "Policy":
-        """Return a NEW policy (version + 1) with ``rule`` appended.
-
-        ``self`` is never modified. Raises on a duplicate rule id.
-        """
-        if self.get_rule(rule.id) is not None:
-            raise PolicyValidationError(f"rule id {rule.id!r} already exists in policy")
-        return Policy(
-            version=self.version + 1,
-            rules=self.rules + (rule,),
-            name=self.name,
-            description=self.description,
-        )
-
-
-# --------------------------------------------------------------------------
-# Matching
-# --------------------------------------------------------------------------
-
-def _lookup(section: Mapping[str, Any], path: str) -> Any:
-    """Resolve ``path`` in ``section``. An exact key wins over dotted traversal."""
-    if path in section:
-        return section[path]
-    current: Any = section
-    for part in path.split("."):
-        if isinstance(current, Mapping) and part in current:
-            current = current[part]
-        else:
-            return _MISSING
-    return current
-
-
-def _match_pattern(spec: Any, value: str) -> bool:
-    patterns = [spec] if isinstance(spec, str) else spec
-    return any(fnmatch.fnmatchcase(value, p) for p in patterns)
-
-
-def _equal(a: Any, b: Any) -> bool:
-    """Equality that never treats ``True`` as ``1``."""
-    if isinstance(a, bool) or isinstance(b, bool):
-        return isinstance(a, bool) and isinstance(b, bool) and a == b
-    return a == b
-
-
-def _check_operator(op: str, operand: Any, value: Any) -> bool:
-    if op == "exists":
-        return (value is not _MISSING) == operand
-    if value is _MISSING:
-        return False  # a missing value never satisfies any other operator
-    if op == "eq":
-        return _equal(value, operand)
-    if op == "ne":
-        return not _check_operator("eq", operand, value)
-    if op == "in":
-        return any(_check_operator("eq", item, value) for item in operand)
-    if op == "not_in":
-        return not _check_operator("in", operand, value)
-    if op in ("gt", "gte", "lt", "lte"):
-        if not _is_number(value):
-            return False
-        return {
-            "gt": value > operand,
-            "gte": value >= operand,
-            "lt": value < operand,
-            "lte": value <= operand,
-        }[op]
-    if op == "contains":
-        if isinstance(value, str):
-            return isinstance(operand, str) and operand in value
-        if isinstance(value, list):
-            return any(_check_operator("eq", operand, item) for item in value)
-        return False
-    if op == "startswith":
-        return isinstance(value, str) and value.startswith(operand)
-    if op == "endswith":
-        return isinstance(value, str) and value.endswith(operand)
-    if op == "glob":
-        return isinstance(value, str) and fnmatch.fnmatchcase(value, operand)
-    raise AssertionError(f"unhandled operator {op}")  # pragma: no cover
-
-
-def _check_condition(cond: Any, value: Any) -> bool:
-    if isinstance(cond, dict):
-        return all(_check_operator(op, operand, value) for op, operand in cond.items())
-    return _check_operator("eq", cond, value)
-
-
-def _describe(value: Any) -> str:
-    return "<missing>" if value is _MISSING else json.dumps(value, sort_keys=True)
-
-
-def _evaluate_rule(rule: Rule, request: Mapping[str, Any]) -> TraceEntry:
-    """Check one rule. All match clauses must hold (logical AND)."""
-    details: list[str] = []
-    matched = True
-    match = rule.match
-    if not match:
-        details.append("empty match: applies to every request")
-    for key in ("requester", "action_type"):
-        if key in match:
-            ok = _match_pattern(match[key], request[key])
-            matched = matched and ok
-            details.append(
-                f"{key} {request[key]!r} {'matches' if ok else 'does not match'} {match[key]!r}"
-            )
-    for key in ("action_parameters", "context"):
-        if key in match:
-            for path, cond in match[key].items():
-                value = _lookup(request[key], path)
-                ok = _check_condition(cond, value)
-                matched = matched and ok
-                details.append(
-                    f"{key}.{path} = {_describe(value)} "
-                    f"{'satisfies' if ok else 'does not satisfy'} {json.dumps(cond, sort_keys=True)}"
+            outcome = _read_outcome(raw_rule.get("outcome"), f"{location} 'outcome'")
+            reason = raw_rule.get("reason", f"matched_rule:{rule_id}")
+            if not isinstance(reason, str) or not reason.strip():
+                raise PolicyValidationError(
+                    f"{location} 'reason' must be a non-empty string."
                 )
-    return TraceEntry(rule.id, rule.effect, matched, tuple(details))
+
+            conditions = raw_rule.get("when")
+            if not isinstance(conditions, Mapping):
+                raise PolicyValidationError(f"{location} 'when' must be a JSON object.")
+            for path in conditions:
+                if (
+                    not isinstance(path, str)
+                    or not path.strip()
+                    or any(not part for part in path.split("."))
+                ):
+                    raise PolicyValidationError(
+                        f"{location} condition keys must be non-empty dot-separated paths."
+                    )
+
+            rules.append(
+                Rule(rule_id, outcome, dict(conditions), reason.strip())
+            )
+
+        return cls(name.strip(), version.strip(), tuple(rules))
+
+    @classmethod
+    def from_json_file(cls, path: str | Path) -> Policy:
+        """Load and validate a policy from a UTF-8 JSON file."""
+        with Path(path).open(encoding="utf-8") as file:
+            return cls.from_mapping(json.load(file))
 
 
-# --------------------------------------------------------------------------
-# Request normalisation
-# --------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Decision:
+    """A policy outcome, reason, matched rule IDs, version, and evidence."""
 
-def normalize_request(request: Any) -> dict[str, Any]:
-    """Validate a request and return a plain dict with all four fields set.
+    outcome: Outcome
+    reason: str
+    matched_rule_ids: tuple[str, ...]
+    policy_version: str
+    evidence: Mapping[str, Any]
+    policy_name: str
 
-    Accepts a mapping, or any object with a ``to_request()`` method
-    (such as :class:`policy_engine.TaskContract`).
-    """
-    if hasattr(request, "to_request") and callable(request.to_request):
-        request = request.to_request()
-    if not isinstance(request, Mapping):
-        raise RequestValidationError("request must be an object")
-    for key in ("requester", "action_type"):
-        value = request.get(key)
-        if not isinstance(value, str) or not value.strip():
-            raise RequestValidationError(f"request {key!r} must be a non-empty string")
-    params = request.get("action_parameters", {})
-    context = request.get("context", {})
-    if not isinstance(params, Mapping):
-        raise RequestValidationError("request 'action_parameters' must be an object")
-    if not isinstance(context, Mapping):
-        raise RequestValidationError("request 'context' must be an object")
-    return {
-        "requester": request["requester"],
-        "action_type": request["action_type"],
-        "action_parameters": dict(params),
-        "context": dict(context),
-    }
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-ready representation with a stable field shape."""
+        return {
+            "outcome": self.outcome,
+            "reason": self.reason,
+            "matched_rule_ids": list(self.matched_rule_ids),
+            "policy_version": self.policy_version,
+            "policy": self.policy_name,
+            "evidence": dict(self.evidence),
+        }
 
-
-# --------------------------------------------------------------------------
-# Engine
-# --------------------------------------------------------------------------
 
 class PolicyEngine:
-    """Evaluates requests against a single, immutable :class:`Policy`.
-
-    To use a new policy version, build a new engine: ``PolicyEngine(new_policy)``.
-    """
+    """Evaluate rules in order; the first matching rule determines the outcome."""
 
     def __init__(self, policy: Policy) -> None:
-        if not isinstance(policy, Policy):
-            raise TypeError("PolicyEngine needs a Policy instance")
-        self._policy = policy
+        self.policy = policy
 
-    @classmethod
-    def from_file(cls, path: str | Path) -> "PolicyEngine":
-        return cls(Policy.load(path))
+    def evaluate(self, context: Mapping[str, Any]) -> Decision:
+        if not isinstance(context, Mapping):
+            raise TypeError("Evaluation context must be a JSON object.")
 
-    @property
-    def policy(self) -> Policy:
-        return self._policy
+        # Keep evidence for each checked rule so decisions can be audited.
+        evaluated_rules = []
+        for rule in self.policy.rules:
+            matched, rule_evidence = rule.evaluate(context)
+            evaluated_rules.append(rule_evidence)
+            if matched:
+                return Decision(
+                    outcome=rule.outcome,
+                    reason=rule.reason,
+                    matched_rule_ids=(rule.rule_id,),
+                    policy_version=self.policy.version,
+                    evidence={"evaluated_rules": evaluated_rules},
+                    policy_name=self.policy.name,
+                )
 
-    @property
-    def version(self) -> int:
-        return self._policy.version
-
-    def evaluate(self, request: Any) -> Decision:
-        req = normalize_request(request)
-        trace = tuple(_evaluate_rule(rule, req) for rule in self._policy.rules)
-        matched = [t for t in trace if t.matched]
-        matched_ids = tuple(t.rule_id for t in matched)
-
-        if not matched:
-            evidence = Evidence(
-                policy_version=self._policy.version,
-                policy_name=self._policy.name,
-                matched_rule_ids=(),
-                deciding_rule_ids=(),
-                trace=trace,
-                default_applied=True,
-            )
-            return Decision(
-                ESCALATE,
-                "No rule matched this request; escalating for human review (default).",
-                evidence,
-            )
-
-        effects = {t.effect for t in matched}
-        winner = next(e for e in CONFLICT_ORDER if e in effects)
-        deciding = tuple(t.rule_id for t in matched if t.effect == winner)
-        conflict = len(effects) > 1
-        verb = {ALLOW: "Allowed", DENY: "Denied", ESCALATE: "Escalated"}[winner]
-        reason = f"{verb} by rule(s) {', '.join(deciding)}"
-        descriptions = [
-            r.description for r in self._policy.rules if r.id in deciding and r.description
-        ]
-        if descriptions:
-            reason += ": " + "; ".join(descriptions)
-        if conflict:
-            reason += f" (conflict resolved: {CONFLICT_RESOLUTION})"
-        evidence = Evidence(
-            policy_version=self._policy.version,
-            policy_name=self._policy.name,
-            matched_rule_ids=matched_ids,
-            deciding_rule_ids=deciding,
-            trace=trace,
-            default_applied=False,
-            conflict=conflict,
+        # Unmatched requests are never implicitly allowed or denied.
+        return Decision(
+            outcome="escalate",
+            reason="no_matching_rule",
+            matched_rule_ids=(),
+            policy_version=self.policy.version,
+            evidence={"evaluated_rules": evaluated_rules},
+            policy_name=self.policy.name,
         )
-        return Decision(winner, reason, evidence)

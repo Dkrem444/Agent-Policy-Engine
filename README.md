@@ -1,8 +1,178 @@
 # policy-engine
 
+[![tests](https://github.com/Dkrem444/Agent-Policy-Engine/actions/workflows/tests.yml/badge.svg)](https://github.com/Dkrem444/Agent-Policy-Engine/actions/workflows/tests.yml)
+
 This engine checks request details against an ordered policy and records the
 decision. Rules use exact-value checks, such as whether `user.role` is
 `"reader"`.
+
+## Quick demo
+
+Three requests against `examples/sample-policy.json`, one for each outcome.
+Every decision names the rule that decided it, the policy version, and the
+evidence for each condition checked. (Run from the project root.)
+
+**Allow** — a reader reads a public document:
+
+```console
+$ PYTHONPATH=src python3 -m policy_engine evaluate examples/sample-policy.json \
+    --context '{"user":{"role":"reader","suspended":false},"document":{"classification":"public"},"action":"read"}'
+{
+  "outcome": "allow",
+  "reason": "reader_can_read",
+  "matched_rule_ids": [
+    "allow-readers-to-read"
+  ],
+  "policy_version": "1.0",
+  "policy": "sample-access-policy",
+  "evidence": {
+    "evaluated_rules": [
+      {
+        "rule_id": "deny-suspended-users",
+        "matched": false,
+        "conditions": [
+          {
+            "path": "user.suspended",
+            "expected": true,
+            "present": true,
+            "actual": false,
+            "matched": false
+          }
+        ]
+      },
+      ...
+      {
+        "rule_id": "allow-readers-to-read",
+        "matched": true,
+        "conditions": [
+          {
+            "path": "user.role",
+            "expected": "reader",
+            "present": true,
+            "actual": "reader",
+            "matched": true
+          },
+          {
+            "path": "action",
+            "expected": "read",
+            "present": true,
+            "actual": "read",
+            "matched": true
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+(`...` marks one non-matching rule, `escalate-restricted-documents`, omitted here.)
+
+**Deny** — a suspended user:
+
+```console
+$ PYTHONPATH=src python3 -m policy_engine evaluate examples/sample-policy.json \
+    --context '{"user":{"role":"reader","suspended":true},"document":{"classification":"public"},"action":"read"}'
+{
+  "outcome": "deny",
+  "reason": "user_is_suspended",
+  "matched_rule_ids": [
+    "deny-suspended-users"
+  ],
+  "policy_version": "1.0",
+  "policy": "sample-access-policy",
+  "evidence": {
+    "evaluated_rules": [
+      {
+        "rule_id": "deny-suspended-users",
+        "matched": true,
+        "conditions": [
+          {
+            "path": "user.suspended",
+            "expected": true,
+            "present": true,
+            "actual": true,
+            "matched": true
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+**Escalate** — a restricted document needs a person to decide:
+
+```console
+$ PYTHONPATH=src python3 -m policy_engine evaluate examples/sample-policy.json \
+    --context '{"user":{"role":"reader","suspended":false},"document":{"classification":"restricted"},"action":"read"}'
+{
+  "outcome": "escalate",
+  "reason": "restricted_document_needs_review",
+  "matched_rule_ids": [
+    "escalate-restricted-documents"
+  ],
+  "policy_version": "1.0",
+  "policy": "sample-access-policy",
+  "evidence": {
+    "evaluated_rules": [
+      {
+        "rule_id": "deny-suspended-users",
+        "matched": false,
+        "conditions": [
+          {
+            "path": "user.suspended",
+            "expected": true,
+            "present": true,
+            "actual": false,
+            "matched": false
+          }
+        ]
+      },
+      {
+        "rule_id": "escalate-restricted-documents",
+        "matched": true,
+        "conditions": [
+          {
+            "path": "document.classification",
+            "expected": "restricted",
+            "present": true,
+            "actual": "restricted",
+            "matched": true
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+A request that matches no rule also escalates, with reason `no_matching_rule`
+and an empty `matched_rule_ids` list. The CLI exits `0` when it produces a
+decision and `2` on an input error, such as malformed JSON or a missing policy file.
+
+## Why this matters
+
+AI agents increasingly take real actions: reading files, changing records,
+sending messages, calling APIs. Those actions need guardrails that are
+auditable and keep a human in the loop for anything the policy does not
+clearly cover. This project is a small, dependency-free engine for that job.
+
+- **Three outcomes, not two.** A decision is `allow`, `deny`, or `escalate`.
+  `escalate` means "a person should decide," so uncertain cases are routed to
+  review instead of being forced into yes or no.
+- **No silent allow.** If no rule matches, the engine escalates. A case the
+  policy does not cover is never approved by default.
+- **First match wins.** Rules are checked in order, and the first rule whose
+  conditions all hold decides. The order of rules is part of the policy, so a
+  stricter rule can be placed ahead of a broader one.
+- **Evidence for audit.** Each decision records the policy version, the matched
+  rule, and the rules checked, with each condition's expected value, actual
+  value, and whether it matched. A reviewer can see why a decision was made.
+- **Humans adopt rules.** Escalated tasks go to a `ReviewQueue`. A person can
+  write a `RuleProposal` from a reviewed task, but a proposal never changes the
+  active policy by itself. Policy updates stay a separate human decision; the
+  system does not learn or add rules on its own.
 
 ## Current Status
 
@@ -127,6 +297,14 @@ Run the example that creates and rejects a proposal with:
 ```bash
 PYTHONPATH=src python3 examples/rule_proposal_example.py
 ```
+
+## Run the tests
+
+```bash
+PYTHONPATH=src python3 -m unittest discover -s tests
+```
+
+The tests use only the Python standard library (`unittest`).
 
 ## Download or export
 

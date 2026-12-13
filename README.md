@@ -20,71 +20,14 @@ pip install .
 
 Or skip the install and run from the source tree with `PYTHONPATH=src python3 -m policy_engine ...`.
 
-Four requests against [`examples/sample-policy.json`](examples/sample-policy.json):
+Check one request from the command line. A guest asks to read a public document; no rule covers guests, so the engine escalates instead of allowing it:
 
-```console
-$ policy-engine evaluate examples/sample-policy.json \
+```bash
+policy-engine evaluate examples/sample-policy.json \
     --context '{"user":{"role":"guest","suspended":false},"document":{"classification":"public"},"action":"read"}'
-{
-  "outcome": "escalate",
-  "reason": "no_matching_rule",
-  "matched_rule_ids": [],
-  "policy_version": "1.0",
-  "policy": "sample-access-policy",
-  "evidence": {
-    "evaluated_rules": [
-      {
-        "rule_id": "deny-suspended-users",
-        "matched": false,
-        "conditions": [
-          {
-            "path": "user.suspended",
-            "expected": true,
-            "present": true,
-            "actual": false,
-            "matched": false
-          }
-        ]
-      },
-      {
-        "rule_id": "escalate-restricted-documents",
-        "matched": false,
-        "conditions": [
-          {
-            "path": "document.classification",
-            "expected": "restricted",
-            "present": true,
-            "actual": "public",
-            "matched": false
-          }
-        ]
-      },
-      {
-        "rule_id": "allow-readers-to-read",
-        "matched": false,
-        "conditions": [
-          {
-            "path": "user.role",
-            "expected": "reader",
-            "present": true,
-            "actual": "guest",
-            "matched": false
-          },
-          {
-            "path": "action",
-            "expected": "read",
-            "present": true,
-            "actual": "read",
-            "matched": true
-          }
-        ]
-      }
-    ]
-  }
-}
 ```
 
-No rule covers a guest, so the request escalates with reason `no_matching_rule`. The evidence lists every rule checked and, for each condition, the expected value, the actual value, whether the field was present, and whether it matched.
+It prints the full decision as JSON, including `"outcome": "escalate"`, `"reason": "no_matching_rule"`, and the evidence for every rule checked. The full output format is shown under [Evaluating a policy](#evaluating-a-policy-cli-and-library).
 
 Using the library, the same policy gives one line per request:
 
@@ -117,9 +60,49 @@ guest (no rule covers this) escalate  rule=-                              reason
 
 The CLI exits `0` when it produces a decision and `2` on an input error, such as malformed JSON or a missing policy file.
 
+## Writing a policy
+
+A policy is a JSON object with a `name`, a `version`, and an ordered `rules` list. Here is [`examples/sample-policy.json`](examples/sample-policy.json):
+
+```json
+{
+  "name": "sample-access-policy",
+  "version": "1.0",
+  "rules": [
+    {
+      "id": "deny-suspended-users",
+      "outcome": "deny",
+      "reason": "user_is_suspended",
+      "when": { "user.suspended": true }
+    },
+    {
+      "id": "escalate-restricted-documents",
+      "outcome": "escalate",
+      "reason": "restricted_document_needs_review",
+      "when": { "document.classification": "restricted" }
+    },
+    {
+      "id": "allow-readers-to-read",
+      "outcome": "allow",
+      "reason": "reader_can_read",
+      "when": { "user.role": "reader", "action": "read" }
+    }
+  ]
+}
+```
+
+- **`rules` and ordering.** Rules are checked from top to bottom, and the first rule whose conditions all hold decides. Put stricter rules first: here `deny-suspended-users` comes before the allow rule, so a suspended reader is denied rather than allowed.
+- **`when`.** A set of exact-value conditions. Every condition must hold for the rule to match. Keys are dot-separated paths into the request, so `"user.role"` reads `{"user": {"role": ...}}`. A missing field does not match.
+- **`outcome`.** Must be `allow`, `deny`, or `escalate`.
+- **`reason`.** A short label copied into the decision. If omitted, it defaults to `matched_rule:<id>`.
+- **`id`.** Must be unique within the policy. It is what `matched_rule_ids` cites.
+- **`version`.** Required and non-empty. Every decision records it, so an audit can tell which policy version was used.
+
+The loader rejects unknown fields, duplicate rule IDs, missing names or versions, and outcomes outside the three allowed values.
+
 ## How it works
 
-A policy is a JSON file with a name, a version, and an ordered list of rules. Each rule has an `id`, an `outcome` (`allow`, `deny`, or `escalate`), a `reason`, and a `when` object of exact-value conditions on dot-separated fields, such as `"user.role": "reader"`.
+The policy format is described in [Writing a policy](#writing-a-policy). The flow through the components:
 
 ```mermaid
 flowchart LR
@@ -147,6 +130,189 @@ flowchart LR
 - **RuleProposal** records a human's suggested rule from a queued review item: the original decision, conditions, a proposed effect, and a reason. It can only be created from a `review_required` result, and it never changes the active policy. [`examples/rule_proposal_example.py`](examples/rule_proposal_example.py) shows a proposal being rejected with a reason while the active policy stays unchanged.
 
 The engine only evaluates. The calling application decides whether to honor the result; [`examples/agent_action_example.py`](examples/agent_action_example.py) shows an agent that proceeds only when authorized, queues escalated tasks, and stops denied ones.
+
+### Decision record
+
+Every decision includes:
+
+- `outcome`: `allow`, `deny`, or `escalate`
+- `reason`: the matching rule's reason, or `no_matching_rule`
+- `matched_rule_ids`: the ID of the deciding rule, or an empty list when no rule matched
+- `policy_version` and `policy` (the policy name)
+- `evidence`: `evaluated_rules`, the rules checked up to and including the deciding rule. Each entry has `rule_id`, `matched`, and a `conditions` list where each condition records `path`, `expected`, `present`, `actual`, and `matched`.
+
+A `TaskResult` from `TaskContract` contains the same fields, plus `task_id` and `status`.
+
+## Usage
+
+The commands below run from the project root. After `pip install .`, use the `policy-engine` command or plain `python3`. Without installing, prefix commands with `PYTHONPATH=src` and run the CLI as `python3 -m policy_engine`.
+
+### Evaluating a policy (CLI and library)
+
+The CLI takes a policy file and a request, given as inline JSON with `--context` or as a file with `--context-file` (the two cannot be combined). It prints the decision as JSON.
+
+```bash
+policy-engine evaluate examples/sample-policy.json \
+    --context '{"user":{"role":"reader","suspended":true},"document":{"classification":"public"},"action":"read"}'
+```
+
+```console
+{
+  "outcome": "deny",
+  "reason": "user_is_suspended",
+  "matched_rule_ids": [
+    "deny-suspended-users"
+  ],
+  "policy_version": "1.0",
+  "policy": "sample-access-policy",
+  "evidence": {
+    "evaluated_rules": [
+      {
+        "rule_id": "deny-suspended-users",
+        "matched": true,
+        "conditions": [
+          {
+            "path": "user.suspended",
+            "expected": true,
+            "present": true,
+            "actual": true,
+            "matched": true
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The CLI exits `0` when it produces a decision, whatever the outcome, and `2` on an input error such as malformed JSON, a non-object context, or a missing or invalid policy file:
+
+```console
+$ policy-engine evaluate examples/sample-policy.json --context '{bad'
+policy-engine: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)
+$ echo $?
+2
+```
+
+From Python, load the policy once and evaluate as many requests as needed:
+
+```python
+from policy_engine import Policy, PolicyEngine
+
+engine = PolicyEngine(Policy.from_json_file("examples/sample-policy.json"))
+d = engine.evaluate({"user": {"role": "reader", "suspended": True}, "action": "read"})
+print(d.outcome, d.reason, d.matched_rule_ids, d.policy_version)
+```
+
+```console
+deny user_is_suspended ('deny-suspended-users',) 1.0
+```
+
+[`examples/run_examples.py`](examples/run_examples.py) prints one full decision for each outcome: `PYTHONPATH=src python3 examples/run_examples.py`.
+
+### TaskContract
+
+`TaskContract` packages a task ID, the requested action, and action details, then asks the engine to evaluate them. The result is a `TaskResult` with the decision, reason, matched rules, policy version, and evidence, plus a `status`: `allow` becomes `authorized`, `deny` becomes `blocked`, and `escalate` becomes `review_required`. The contract's own `task_id` and `action` override any fields with those names in `action_details`.
+
+```python
+from policy_engine import Policy, PolicyEngine, TaskContract
+
+engine = PolicyEngine(Policy.from_json_file("examples/sample-policy.json"))
+for task_id, details in [
+    ("t1", {"user": {"role": "reader", "suspended": False}, "document": {"classification": "public"}}),
+    ("t2", {"user": {"role": "reader", "suspended": True}}),
+    ("t3", {"user": {"role": "guest", "suspended": False}}),
+]:
+    r = TaskContract(task_id=task_id, action="read", action_details=details).evaluate(engine)
+    print(r.task_id, r.decision, "->", r.status)
+```
+
+```console
+t1 allow -> authorized
+t2 deny -> blocked
+t3 escalate -> review_required
+```
+
+Full example: `PYTHONPATH=src python3 examples/task_contract_example.py`.
+
+### Agent action flow
+
+[`examples/agent_action_example.py`](examples/agent_action_example.py) shows how a calling agent can use the status: it proceeds only when the task is `authorized`, adds `review_required` tasks to a `ReviewQueue` and pauses, and stops `blocked` tasks. The engine does not enforce this; the caller does.
+
+```bash
+PYTHONPATH=src python3 examples/agent_action_example.py
+```
+
+```console
+Agent paused; request sent to ReviewQueue.
+Decision: escalate
+Task status: review_required
+Tasks in ReviewQueue: 1
+```
+
+### ReviewQueue
+
+`ReviewQueue` holds evaluated tasks that need a person. It accepts only `TaskResult` items with status `review_required` and raises `ValueError` for any other status. It keeps tasks in memory, in the order they were added, and exposes them as `queue.tasks`. It is not saved to disk.
+
+```python
+from policy_engine import Policy, PolicyEngine, ReviewQueue, TaskContract
+
+engine = PolicyEngine(Policy.from_json_file("examples/sample-policy.json"))
+queue = ReviewQueue()
+queue.add(TaskContract("t3", "read", {"user": {"role": "guest"}}).evaluate(engine))
+
+allowed = TaskContract("t1", "read", {"user": {"role": "reader"}}).evaluate(engine)
+try:
+    queue.add(allowed)
+except ValueError as e:
+    print("rejected:", e)
+print([t.task_id for t in queue.tasks], len(queue))
+```
+
+```console
+rejected: Only tasks with status 'review_required' can be queued.
+['t3'] 1
+```
+
+Full example: `PYTHONPATH=src python3 examples/review_queue_example.py`.
+
+### RuleProposal
+
+A person reviewing a queued task can record a suggested rule with `RuleProposal.from_review_item()`. It takes a `review_required` result and keeps the original decision, the proposed conditions, a proposed effect (`allow`, `deny`, or `escalate`), and a reason. A proposal is only a record: it never modifies or reloads the active policy, and updating the policy is a separate human decision.
+
+```python
+from policy_engine import Policy, PolicyEngine, ReviewQueue, RuleProposal, TaskContract
+
+policy = Policy.from_json_file("examples/sample-policy.json")
+queue = ReviewQueue()
+queue.add(TaskContract("t3", "read", {"user": {"role": "guest"}}).evaluate(PolicyEngine(policy)))
+
+proposal = RuleProposal.from_review_item(
+    queue.tasks[0],
+    conditions={"user.role": "guest"},
+    proposed_effect="deny",
+    reason="Guests have no approved access.",
+)
+print(proposal.to_dict()["proposed_effect"], proposal.to_dict()["conditions"])
+print("active policy rules:", len(policy.rules))
+```
+
+```console
+deny {'user.role': 'guest'}
+active policy rules: 3
+```
+
+`RuleProposal` has no approve or reject method. [`examples/rule_proposal_example.py`](examples/rule_proposal_example.py) shows a rejection as a small dictionary in the script (`"status": "rejected"` with a reason) and checks that the active policy is unchanged: `PYTHONPATH=src python3 examples/rule_proposal_example.py`.
+
+### Universal Task Contract example
+
+[`examples/universal_task_contract.json`](examples/universal_task_contract.json) shows a portable request format for outside callers, with a request ID, requester identity, action type, action parameters, and context, plus an `expected_decision_response_format` describing the response fields. [`examples/universal_task_contract_example.py`](examples/universal_task_contract_example.py) defines `UniversalTaskContract` and `DecisionResponse` dataclasses, loads the JSON, adapts it to `TaskContract`, and prints the response. These dataclasses live in `examples/`, not in the installed package.
+
+```bash
+PYTHONPATH=src python3 examples/universal_task_contract_example.py
+```
+
+The sample request is for a restricted document, so the response has `"status": "review_required"` and `"decision": "escalate"`.
 
 ## Design decisions and tradeoffs
 
@@ -186,13 +352,7 @@ tests/               unittest tests for the engine, CLI, task contract, review q
 .github/workflows/tests.yml   CI on Python 3.11, 3.12, and 3.13
 ```
 
-Run any example from the project root, for example:
-
-```bash
-PYTHONPATH=src python3 examples/run_examples.py
-PYTHONPATH=src python3 examples/agent_action_example.py
-PYTHONPATH=src python3 examples/rule_proposal_example.py
-```
+Each example is shown with its run command in [Usage](#usage).
 
 ## Running the tests
 

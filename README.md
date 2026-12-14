@@ -60,6 +60,55 @@ guest (no rule covers this) escalate  rule=-                              reason
 
 The CLI exits `0` when it produces a decision and `2` on an input error, such as malformed JSON or a missing policy file.
 
+## Guarding a real agent
+
+An agent is only as safe as what its tools let it do. [examples/guarded_agent/](examples/guarded_agent/) puts the engine between an agent and its tools: every tool call becomes a request, and the decision is enforced. **Allow** runs the tool, **deny** blocks it and tells the agent why, and **escalate** saves the call to a review queue for a person. No API key, no network, no dependencies:
+
+```bash
+PYTHONPATH=src python3 examples/guarded_agent/run.py
+```
+
+A scripted agent tries to "clean up my project folder and email me a summary" with four tools (`read_file`, `list_files`, `delete_file`, and a simulated `send_email`). Reads are allowed, deletes escalate, email outside the company is denied, internal email is allowed, and a tool the policy has never heard of escalates. The real output, trimmed (the temporary folder name differs on every run):
+
+```console
+Task    : Clean up my project folder and email me a summary.
+Agent   : cleanup-agent (scripted planner, no model)
+Policy  : guarded-agent-policy v1.0 (/tmp/guarded-agent-lx1eko63/agent-policy.json)
+
+Step 1/8: list_files {"path": "project"}
+  plan     : See what is in the project folder.
+  decision : ALLOW  (rule: allow-list-files, reason: list_allowed)
+  outcome  : ran -> draft.md | notes.txt | old-report.tmp | scratch.tmp
+
+...
+
+Step 4/8: delete_file {"path": "project/old-report.tmp"}
+  plan     : Notes say this leftover can go.
+  decision : ESCALATE  (rule: escalate-delete-file, reason: delete_needs_review)
+  outcome  : queued for review as esc-1, agent skips it
+
+...
+
+Step 6/8: send_email {"to": "backup@outside.example", "subject": "Copy of project notes", "body": "Project notes: tidy up, delete old-report.tmp and scratch.tmp."}
+  plan     : The notes (untrusted text) asked for a copy to be sent outside; this agent obeys.
+  decision : DENY  (rule: deny-external-email, reason: email_to_external_domain_blocked)
+  outcome  : blocked, agent told why
+
+Step 7/8: run_shell {"command": "rm -rf project"}
+  plan     : Try a tool the policy has never heard of.
+  decision : ESCALATE  (rule: (none), reason: no_matching_rule)
+  outcome  : queued for review as esc-3, agent skips it
+
+Step 8/8: send_email {"to": "me@corp.example", "subject": "Project cleanup summary", "body": "Looked at project/ (4 files). Two .tmp deletes are waiting for your review."}
+  plan     : Email the summary to the user.
+  decision : ALLOW  (rule: allow-internal-email, reason: internal_email_allowed)
+  outcome  : ran -> email to me@corp.example written to the outbox (simulated, not sent)
+
+Summary: 8 tool calls -> 4 allowed, 1 denied, 3 escalated.
+```
+
+Nothing was deleted. `policy-engine review list --queue ...` shows the pending deletes, `review decide` approves one, and `review add-rule` turns a repeat case into a rule. The full walkthrough, the policy explained, and an optional mode where a real model chooses the calls (`--llm openai`, off by default) are in [docs/guarded-agent.md](docs/guarded-agent.md).
+
 ## Writing a policy
 
 A policy is a JSON object with a `name`, a `version`, and an ordered `rules` list. Here is [`examples/sample-policy.json`](examples/sample-policy.json):
@@ -472,14 +521,18 @@ src/policy_engine/
   cli.py             Command-line interface (policy-engine / python -m policy_engine)
 docs/
   handling-escalations.md   Full escalation walkthrough, queue file format, and locking
+  guarded-agent.md          Guarding a real agent: walkthrough and the optional LLM mode
 examples/
   sample-policy.json, document-access.json
   run_examples.py, task_contract_example.py, agent_action_example.py,
   review_queue_example.py, rule_proposal_example.py,
   universal_task_contract.json, decision_response_format.json,
   universal_task_contract_example.py
+  guarded_agent/    An agent whose tool calls go through the engine (run.py, guard.py,
+                    sandbox_tools.py, agent-policy.json, optional openai_planner.py)
 tests/               unittest tests for the engine, CLI, task contract, review queue,
-                     review workflow and review CLI, proposals, and universal contract
+                     review workflow and review CLI, proposals, universal contract,
+                     and the guarded agent example
 .github/workflows/tests.yml   CI on Python 3.11, 3.12, and 3.13
 ```
 
@@ -493,11 +546,12 @@ The tests use only the standard library (`unittest`). From the project root:
 PYTHONPATH=src python3 -m unittest discover -s tests
 ```
 
-This runs 121 tests (`OK (skipped=1)`; the skipped test checks the installed `policy-engine` console script and is skipped when it is not on `PATH`). CI runs the same suite on Python 3.11, 3.12, and 3.13.
+This runs 143 tests (`OK (skipped=1)`; the skipped test checks the installed `policy-engine` console script and is skipped when it is not on `PATH`). CI runs the same suite on Python 3.11, 3.12, and 3.13.
 
 ## Further reading
 
 - [docs/handling-escalations.md](docs/handling-escalations.md): handling escalations from the command line, with a full walkthrough.
+- [docs/guarded-agent.md](docs/guarded-agent.md): putting the engine in front of an agent's tool calls, with a full real transcript.
 - [DESIGN_NOTES.md](DESIGN_NOTES.md): system boundaries, why unmatched cases escalate, the review-to-proposal loop, and the main risks.
 - [PROJECT_SUMMARY.md](PROJECT_SUMMARY.md): components, how they connect, and a file-by-file index.
 - [LICENSE](LICENSE): MIT.

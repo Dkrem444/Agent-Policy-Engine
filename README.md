@@ -503,6 +503,8 @@ The engine works on its own from files: no server, database, or app. In three st
 
 **Working alone?** You can approve your own rules. Run `review add-rule` with just `--reviewer`, and the rule is written in one step. The self-approval check only applies when you opt into a two-person process, where one person records a rule with `review propose --proposed-by` and someone else must approve it.
 
+**Check broad rules.** If a new rule leaves out a field of the request it came from, such as the file path of a delete, `add-rule` prints a warning on stderr that shows what the rule will match and suggests a narrower `--when`. The rule is still written; read the warning before you use the new policy.
+
 Every action records the reviewer, the reason, and a UTC timestamp. Nothing changes a policy automatically. Full walkthrough with real output, how `add-rule` places and versions rules, the queue file format, and locking: [docs/handling-escalations.md](docs/handling-escalations.md).
 
 ## Design decisions and tradeoffs

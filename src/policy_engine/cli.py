@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from .engine import Policy, PolicyEngine
+from .policy_update import broad_rule_warning
 from .review_queue import ReviewItem, ReviewQueue
 from .task_contract import TaskResult
 
@@ -193,9 +194,21 @@ def _evaluate(args: argparse.Namespace) -> int:
 
 
 def _review(args: argparse.Namespace) -> int:
+    warning = None
     with ReviewQueue.locked(args.queue) as queue:
         output = _run_review(args, queue)
+        if args.review_command == "add-rule":
+            item = queue.get(args.item_id)
+            rule = (item.resolution or {}).get("rule")
+            if isinstance(rule, Mapping):
+                # A pending proposal can only be approved without --outcome.
+                warning = broad_rule_warning(
+                    rule, item.context, from_proposal=args.outcome is None
+                )
     _print(output)
+    if warning is not None:
+        # stderr keeps stdout valid JSON for scripts that read it.
+        print(warning, file=sys.stderr)
     return 0
 
 

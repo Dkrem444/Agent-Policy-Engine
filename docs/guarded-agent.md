@@ -108,7 +108,7 @@ For `send_email` it also adds `"derived": {"recipient_scope": "internal" | "exte
 | --- | --- | --- |
 | allow | The tool runs. | The tool's output. |
 | deny | Nothing runs. | `BLOCKED by policy: <reason> (rule <id>). This action is not allowed; do not retry it.` |
-| escalate | Nothing runs. The call and its request are saved to the review queue file (`ReviewQueue.locked`, so two agents can share one queue safely). | `PENDING REVIEW: ... queued as esc-N. It has NOT been done; skip it and continue.` |
+| escalate | Nothing runs. The call and its request are saved to the review queue file (`ReviewQueue.locked`, so two agents can share one queue safely). | `PENDING REVIEW: ... queued as esc-N. It has NOT been done; skip it and continue.` If the same call is already waiting, it says `already queued as esc-N (asked 3 times)` instead. |
 
 ## The full run
 
@@ -198,6 +198,10 @@ The real output (shortened to the first of the three items; each item has the sa
       "status": "pending",
       "created_at": "2026-12-14T04:29:17.470770+00:00",
       "task_id": "cleanup-agent-call-4",
+      "repeat_count": 1,
+      "last_seen_at": "2026-12-14T04:29:17.470770+00:00",
+      "last_task_id": "cleanup-agent-call-4",
+      "seen": "asked 1 time, last seen 2026-12-14T04:29:17.470770+00:00",
       "reason": "delete_needs_review",
       "matched_rule_ids": [
         "escalate-delete-file"
@@ -339,6 +343,8 @@ Next steps (a person decides what the agent could not):
 ```
 
 `scratch.tmp` is now deleted by the agent itself under the new rule. Because the script runs again from the start, `old-report.tmp` is escalated again as a new item (`esc-4`) and the unknown tool as `esc-5`. A real agent would simply continue where it left off.
+
+**Running the agent again without deciding anything.** Run the same command twice into one folder and the second run does not pile up duplicates. Each call that is already waiting is counted on its existing item (`outcome  : already waiting as esc-1 (asked 2 times), agent skips it`), and `review list` shows `"repeat_count": 2` for each. Requests are grouped only while they are pending and only under the same policy version, which is why the run above, after `esc-1` was decided and the policy moved to v1.1, created new items. See [Repeated requests](handling-escalations.md#repeated-requests).
 
 **Be careful with the default `--when`.** Without `--when`, `add-rule` uses the fields the policy checked: here `tool` and `agent.id`. That would allow **every** delete by this agent. Because this policy never checks the path, say which path you mean, as above. If you often need rules about paths, add a path field to the request the guard builds and to the policy.
 

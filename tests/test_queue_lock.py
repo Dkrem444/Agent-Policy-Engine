@@ -136,7 +136,8 @@ class QueueLockTests(LockCase):
                     with ReviewQueue.locked(self.queue_path, missing_ok=True, timeout=30) as queue:
                         result = TaskContract(f"t{n}", "read", {"user": {"role": "guest"}}).evaluate(
                             PolicyEngine(Policy.from_json_file(self.policy)))
-                        queue.add(result, context=GUEST)
+                        # A different request each time, so nothing is grouped.
+                        queue.add(result, context={**GUEST, "writer": threading.get_ident(), "n": n})
             except BaseException as error:  # pragma: no cover - reported below
                 errors.append(error)
 
@@ -153,15 +154,15 @@ class QueueLockTests(LockCase):
 
     def test_processes_do_not_lose_updates(self) -> None:
         writers, per_writer = 4, 8
+        # A different request each time, so nothing is grouped.
         processes = [
             subprocess.Popen(
                 [sys.executable, "-m", "policy_engine", "evaluate", "policy.json",
-                 "--queue", "review.json", "--context", json.dumps(GUEST)],
+                 "--queue", "review.json", "--context", json.dumps({**GUEST, "n": n})],
                 cwd=self.dir, env=dict(os.environ, PYTHONPATH=str(SRC)),
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
             )
-            for _ in range(writers)
-            for _ in range(per_writer)
+            for n in range(writers * per_writer)
         ]
         for p in processes:
             _, err = p.communicate(timeout=120)
@@ -175,8 +176,11 @@ class QueueLockTests(LockCase):
         self.assertFalse(lock_path_for(self.queue_path).exists())
 
     def test_concurrent_review_actions_on_different_items_are_all_kept(self) -> None:
-        for _ in range(6):
-            self.run_cli("evaluate", "policy.json", "--queue", "review.json", "--context", json.dumps(GUEST))
+        for n in range(6):
+            self.run_cli(
+                "evaluate", "policy.json", "--queue", "review.json",
+                "--context", json.dumps({**GUEST, "n": n}),
+            )
         processes = [
             subprocess.Popen(
                 [sys.executable, "-m", "policy_engine", "review", "decide", f"esc-{n}",

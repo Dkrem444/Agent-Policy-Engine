@@ -119,7 +119,13 @@ def show_result(result: GuardResult) -> None:
     elif result.outcome == "blocked":
         print("  outcome  : blocked, agent told why")
     else:
-        print(f"  outcome  : queued for review as {result.review_id}, agent skips it")
+        if result.repeat_count > 1:
+            print(
+                f"  outcome  : already waiting as {result.review_id} "
+                f"(asked {result.repeat_count} times), agent skips it"
+            )
+        else:
+            print(f"  outcome  : queued for review as {result.review_id}, agent skips it")
     print()
 
 

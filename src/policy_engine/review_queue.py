@@ -73,6 +73,31 @@ def _task_from_dict(data: Any) -> TaskResult:
     return task
 
 
+def duplicate_key(task: TaskResult, context: Mapping[str, Any] | None) -> str | None:
+    """Return the key two escalations share when they are the same request.
+
+    The key is canonical JSON (sorted keys, no extra spaces) of the original
+    request context plus the decision's identity: policy name, policy version,
+    outcome, reason, and matched rule IDs. The task ID, the evidence (which
+    follows from the context and policy), and the policy file path are not part
+    of it. A request with no stored context has no key, so it is never grouped.
+    """
+    if context is None:
+        return None
+    return json.dumps(
+        {
+            "context": context,
+            "policy": task.policy_name,
+            "policy_version": task.policy_version,
+            "outcome": task.decision,
+            "reason": task.reason,
+            "matched_rule_ids": list(task.matched_rule_ids),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
 def _decision_summary(decision: Any) -> dict[str, Any]:
     return {
         "outcome": decision.outcome,
@@ -94,6 +119,17 @@ class ReviewItem:
     status: ItemStatus = "pending"
     proposals: list[RuleProposal] = field(default_factory=list)
     resolution: dict[str, Any] | None = None
+    # How many identical requests this item stands for, and when the latest
+    # arrived. See ReviewQueue.add(). Older queue files lack these fields.
+    repeat_count: int = 1
+    last_seen_at: str | None = None
+    last_task_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.last_seen_at is None:
+            self.last_seen_at = self.created_at
+        if self.last_task_id is None:
+            self.last_task_id = self.task.task_id
 
     @property
     def pending_proposal(self) -> RuleProposal | None:
@@ -127,6 +163,11 @@ class ReviewItem:
                     missing.append(path)
         return missing
 
+    def seen_text(self) -> str:
+        """Return a short sentence such as "asked 3 times, last seen <UTC time>"."""
+        times = "1 time" if self.repeat_count == 1 else f"{self.repeat_count} times"
+        return f"asked {times}, last seen {self.last_seen_at}"
+
     def summary(self) -> dict[str, Any]:
         """Return the short form shown by ``review list``."""
         return {
@@ -134,6 +175,10 @@ class ReviewItem:
             "status": self.status,
             "created_at": self.created_at,
             "task_id": self.task.task_id,
+            "repeat_count": self.repeat_count,
+            "last_seen_at": self.last_seen_at,
+            "last_task_id": self.last_task_id,
+            "seen": self.seen_text(),
             "reason": self.task.reason,
             "matched_rule_ids": list(self.task.matched_rule_ids),
             "policy": self.task.policy_name,
@@ -153,6 +198,9 @@ class ReviewItem:
             "policy_file": self.policy_file,
             "proposals": [proposal.to_dict() for proposal in self.proposals],
             "resolution": None if self.resolution is None else dict(self.resolution),
+            "repeat_count": self.repeat_count,
+            "last_seen_at": self.last_seen_at,
+            "last_task_id": self.last_task_id,
         }
 
     @classmethod
@@ -171,6 +219,17 @@ class ReviewItem:
             raise ReviewError(
                 f"Review item '{item_id}' must have a resolution exactly when it is not pending."
             )
+        repeat_count = data.get("repeat_count", 1)
+        if not isinstance(repeat_count, int) or isinstance(repeat_count, bool) or repeat_count < 1:
+            raise ReviewError(
+                f"Review item '{item_id}' 'repeat_count' must be a whole number of at least 1."
+            )
+        last_seen_at = data.get("last_seen_at")
+        if last_seen_at is not None:
+            last_seen_at = _require_text(last_seen_at, "Review item 'last_seen_at'")
+        last_task_id = data.get("last_task_id")
+        if last_task_id is not None:
+            last_task_id = _require_text(last_task_id, "Review item 'last_task_id'")
         raw_proposals = data.get("proposals", [])
         if not isinstance(raw_proposals, list):
             raise ReviewError(f"Review item '{item_id}' 'proposals' must be a list.")
@@ -183,6 +242,9 @@ class ReviewItem:
             status=status,
             proposals=[RuleProposal.from_dict(p) for p in raw_proposals],
             resolution=None if resolution is None else dict(resolution),
+            repeat_count=repeat_count,
+            last_seen_at=last_seen_at,
+            last_task_id=last_task_id,
         )
 
 
@@ -205,11 +267,22 @@ class ReviewQueue:
         *,
         context: Mapping[str, Any] | None = None,
         policy_file: str | Path | None = None,
+        group_repeats: bool = True,
     ) -> ReviewItem:
         """Add a review-required task; reject results with other statuses.
 
         Pass the evaluated ``context`` so a reviewer can later check a new rule
         against the original request.
+
+        Repeated requests are grouped. If a **pending** item already has the same
+        context and the same decision (see ``duplicate_key``), no new item is
+        made: that item's ``repeat_count`` goes up by one, and its
+        ``last_seen_at`` and ``last_task_id`` are updated. It is returned, so
+        ``item.repeat_count > 1`` tells the caller the request was merged. Items
+        that are already decided, given a rule, or dismissed are never merged
+        into, and a request with no context is never merged. If several pending
+        items match, the oldest one is used. Pass ``group_repeats=False`` to
+        always create a new item.
         """
         if not isinstance(task, TaskResult):
             raise TypeError("ReviewQueue accepts TaskResult instances.")
@@ -217,10 +290,20 @@ class ReviewQueue:
             raise ValueError("Only tasks with status 'review_required' can be queued.")
         if context is not None and not isinstance(context, Mapping):
             raise TypeError("Review item context must be a mapping.")
+        stored = None if context is None else json.loads(json.dumps(context))
+        if group_repeats:
+            key = duplicate_key(task, stored)
+            if key is not None:
+                for existing in self._items:
+                    if existing.status == "pending" and duplicate_key(existing.task, existing.context) == key:
+                        existing.repeat_count += 1
+                        existing.last_seen_at = _now()
+                        existing.last_task_id = task.task_id
+                        return existing
         item = ReviewItem(
             item_id=f"{_ID_PREFIX}{self._next_id}",
             task=task,
-            context=None if context is None else json.loads(json.dumps(context)),
+            context=stored,
             policy_file=None if policy_file is None else str(policy_file),
         )
         self._next_id += 1

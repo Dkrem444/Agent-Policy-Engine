@@ -78,6 +78,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="task ID to record with a queued escalation; defaults to a generated ID",
     )
 
+    evaluate.add_argument(
+        "--no-group",
+        action="store_true",
+        help="with --queue, always add a new item instead of merging into an identical pending one",
+    )
+
     review = subparsers.add_parser("review", help="handle escalated requests")
     actions = review.add_subparsers(dest="review_command", required=True)
 
@@ -172,8 +178,10 @@ def _evaluate(args: argparse.Namespace) -> int:
     context = _load_context(args.context, args.context_file)
     decision = PolicyEngine(policy).evaluate(context)
     output = decision.to_dict()
+    merged_into = None
+    item_id = None
     if args.queue is not None:
-        item_id = None
+        repeat_count = None
         if decision.outcome == "escalate":
             # The lock covers reading, adding, and saving the queue.
             with ReviewQueue.locked(args.queue, missing_ok=True) as queue:
@@ -187,9 +195,25 @@ def _evaluate(args: argparse.Namespace) -> int:
                     policy_name=decision.policy_name,
                     evidence=decision.evidence,
                 )
-                item_id = queue.add(task, context=context, policy_file=args.policy).item_id
+                item = queue.add(
+                    task,
+                    context=context,
+                    policy_file=args.policy,
+                    group_repeats=not args.no_group,
+                )
+                item_id, repeat_count = item.item_id, item.repeat_count
+                if item.repeat_count > 1:
+                    merged_into = item.seen_text()
         output["review_item_id"] = item_id
+        output["review_item_repeat_count"] = repeat_count
     _print(output)
+    if merged_into is not None:
+        # stderr keeps stdout valid JSON for scripts that read it.
+        print(
+            f"Note: identical to pending item {item_id}, so no new item was created "
+            f"({merged_into}).",
+            file=sys.stderr,
+        )
     return 0
 
 
@@ -218,7 +242,8 @@ def _run_review(args: argparse.Namespace, queue: ReviewQueue) -> Any:
         items = queue.items if args.all else queue.pending()
         return {"items": [item.summary() for item in items]}
     if command == "show":
-        return queue.get(args.item_id).to_dict()
+        item = queue.get(args.item_id)
+        return {**item.to_dict(), "seen": item.seen_text()}
 
     if command == "decide":
         item = queue.decide(

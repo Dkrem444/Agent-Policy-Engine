@@ -26,7 +26,7 @@ class ReviewQueueTests(unittest.TestCase):
             {
                 "name": "allow-policy",
                 "version": "1.0",
-                "rules": [{"id": "allow-all", "outcome": "allow", "when": {}}],
+                "rules": [{"id": "allow-read", "outcome": "allow", "when": {"action": "read"}}],
             }
         )
         task = TaskContract(

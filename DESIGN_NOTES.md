@@ -28,8 +28,10 @@ before anyone changes the policy.
 2. A person examines the original decision and its evidence.
 3. The person creates a `RuleProposal` with conditions, a proposed effect, and
    a reason. The proposal keeps a reference to the original decision.
-4. The proposal remains separate from the active policy. A person must decide
-   whether to update the policy and choose its new version.
+4. A reviewer approves or rejects the proposal once, and the proposal records
+   the reviewer, reason, and time. Neither choice changes the active policy.
+5. The proposal remains separate from the active policy. A person must decide
+   whether to add an approved rule to the policy and choose its new version.
 
 ## 4. Main risks we are designing against
 

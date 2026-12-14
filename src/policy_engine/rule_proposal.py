@@ -3,23 +3,36 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Literal
 
 from .engine import Outcome
 from .task_contract import TaskResult
 
 _PROPOSAL_EFFECTS = {"allow", "deny", "escalate"}
 
+ProposalStatus = Literal["pending", "approved", "rejected"]
 
-@dataclass(frozen=True)
+
+@dataclass
 class RuleProposal:
-    """Describe a rule for review; proposals never change an active policy."""
+    """Describe a rule for review; proposals never change an active policy.
+
+    A proposal starts as ``pending``. A human reviewer can approve or reject it
+    once; the decision, reviewer, reason, and time are recorded on the proposal
+    and nowhere else. Approving does not add the rule to any policy.
+    """
 
     original_decision: Mapping[str, Any]
     conditions: Mapping[str, Any]
     proposed_effect: Outcome
     reason: str
+    # Review state can only be set through approve() and reject().
+    status: ProposalStatus = field(default="pending", init=False)
+    reviewer: str | None = field(default=None, init=False)
+    review_reason: str | None = field(default=None, init=False)
+    reviewed_at: str | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.original_decision, Mapping):
@@ -66,11 +79,59 @@ class RuleProposal:
             reason=reason,
         )
 
+    def approve(self, reviewer: str, reason: str) -> None:
+        """Record an approval. This does not change any policy."""
+        self._record_review("approved", reviewer, reason)
+
+    def reject(self, reviewer: str, reason: str) -> None:
+        """Record a rejection. This does not change any policy."""
+        self._record_review("rejected", reviewer, reason)
+
+    def _record_review(self, status: ProposalStatus, reviewer: str, reason: str) -> None:
+        if self.status != "pending":
+            raise ValueError(
+                f"Proposal is already {self.status}; only a pending proposal can be reviewed."
+            )
+        if not isinstance(reviewer, str) or not reviewer.strip():
+            raise ValueError("Reviewer must be a non-empty string.")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("Review reason must be a non-empty string.")
+        self.status = status
+        self.reviewer = reviewer.strip()
+        self.review_reason = reason.strip()
+        self.reviewed_at = datetime.now(timezone.utc).isoformat()
+
+    def to_policy_rule(self, rule_id: str) -> dict[str, Any]:
+        """Return an approved proposal as a policy rule for a person to add by hand.
+
+        The result is a plain dict in the policy file format. Nothing is added to
+        any policy; a person must edit the policy and choose its new version.
+        """
+        if self.status != "approved":
+            raise ValueError("Only an approved proposal can be turned into a policy rule.")
+        if not isinstance(rule_id, str) or not rule_id.strip():
+            raise ValueError("Rule ID must be a non-empty string.")
+        return {
+            "id": rule_id.strip(),
+            "outcome": self.proposed_effect,
+            "reason": self.reason,
+            "when": dict(self.conditions),
+        }
+
     def to_dict(self) -> dict[str, Any]:
-        """Return a JSON-ready proposal without applying it to a policy."""
+        """Return a JSON-ready proposal, including its review outcome."""
+        review = None
+        if self.status != "pending":
+            review = {
+                "reviewer": self.reviewer,
+                "reason": self.review_reason,
+                "reviewed_at": self.reviewed_at,
+            }
         return {
             "original_decision": dict(self.original_decision),
             "conditions": dict(self.conditions),
             "proposed_effect": self.proposed_effect,
             "reason": self.reason,
+            "status": self.status,
+            "review": review,
         }

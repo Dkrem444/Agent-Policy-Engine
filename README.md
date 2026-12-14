@@ -92,13 +92,13 @@ A policy is a JSON object with a `name`, a `version`, and an ordered `rules` lis
 ```
 
 - **`rules` and ordering.** Rules are checked from top to bottom, and the first rule whose conditions all hold decides. Put stricter rules first: here `deny-suspended-users` comes before the allow rule, so a suspended reader is denied rather than allowed.
-- **`when`.** A set of exact-value conditions. Every condition must hold for the rule to match. Keys are dot-separated paths into the request, so `"user.role"` reads `{"user": {"role": ...}}`. A missing field does not match.
+- **`when`.** Required, with at least one exact-value condition. Every condition must hold for the rule to match. Keys are dot-separated paths into the request, so `"user.role"` reads `{"user": {"role": ...}}`. A missing field does not match.
 - **`outcome`.** Must be `allow`, `deny`, or `escalate`.
 - **`reason`.** A short label copied into the decision. If omitted, it defaults to `matched_rule:<id>`.
 - **`id`.** Must be unique within the policy. It is what `matched_rule_ids` cites.
 - **`version`.** Required and non-empty. Every decision records it, so an audit can tell which policy version was used.
 
-The loader rejects unknown fields, duplicate rule IDs, missing names or versions, and outcomes outside the three allowed values.
+The loader rejects unknown fields, duplicate rule IDs, missing names or versions, outcomes outside the three allowed values, and any rule whose `when` is missing, not an object, or empty. An empty `when` would match every request, so a rule like `"when": {}` could allow everything; the loader refuses it with a `PolicyValidationError`. Building a `Rule` directly with no conditions is refused the same way.
 
 ## How it works
 
@@ -116,9 +116,9 @@ flowchart LR
     D -->|review_required| Q[ReviewQueue]
     Q --> H[Human review]
     H --> P[RuleProposal]
-    P --> R{Human approves?}
-    R -->|yes| U[Separate, manual<br/>policy update]
-    R -->|no| J[Rejection recorded]
+    P --> R{Reviewer decides}
+    R -->|approve| U[Approval recorded,<br/>then a person updates the policy manually]
+    R -->|reject| J[Rejection recorded]
 ```
 
 - **Three states only.** A decision is `allow`, `deny`, or `escalate`. Policy loading and direct `Rule` construction reject any other outcome.
@@ -127,7 +127,7 @@ flowchart LR
 - **Evidence on every decision.** Each decision records `outcome`, `reason`, `matched_rule_ids`, `policy_version`, the policy name, and `evidence`: the rules checked up to and including the deciding rule, with each condition's expected and actual values.
 - **TaskContract** wraps a task ID, an action, and its details, evaluates them, and maps the outcome to a status: `allow` → `authorized`, `deny` → `blocked`, `escalate` → `review_required`. [`examples/universal_task_contract.json`](examples/universal_task_contract.json) shows a portable request and response shape for outside callers, adapted to `TaskContract` by [`examples/universal_task_contract_example.py`](examples/universal_task_contract_example.py).
 - **ReviewQueue** is an in-memory, arrival-ordered queue. It accepts only results with status `review_required` and rejects anything else.
-- **RuleProposal** records a human's suggested rule from a queued review item: the original decision, conditions, a proposed effect, and a reason. It can only be created from a `review_required` result, and it never changes the active policy. [`examples/rule_proposal_example.py`](examples/rule_proposal_example.py) shows a proposal being rejected with a reason while the active policy stays unchanged.
+- **RuleProposal** records a human's suggested rule from a queued review item: the original decision, conditions, a proposed effect, and a reason. It can only be created from a `review_required` result. A reviewer approves or rejects it once with `approve()` or `reject()`, which record the reviewer, reason, and time. Neither call changes the active policy; an approved rule is added by a person editing the policy file. [`examples/rule_proposal_example.py`](examples/rule_proposal_example.py) shows both.
 
 The engine only evaluates. The calling application decides whether to honor the result; [`examples/agent_action_example.py`](examples/agent_action_example.py) shows an agent that proceeds only when authorized, queues escalated tasks, and stops denied ones.
 
@@ -278,7 +278,11 @@ Full example: `PYTHONPATH=src python3 examples/review_queue_example.py`.
 
 ### RuleProposal
 
-A person reviewing a queued task can record a suggested rule with `RuleProposal.from_review_item()`. It takes a `review_required` result and keeps the original decision, the proposed conditions, a proposed effect (`allow`, `deny`, or `escalate`), and a reason. A proposal is only a record: it never modifies or reloads the active policy, and updating the policy is a separate human decision.
+A person reviewing a queued task can record a suggested rule with `RuleProposal.from_review_item()`. It takes a `review_required` result and keeps the original decision, the proposed conditions, a proposed effect (`allow`, `deny`, or `escalate`), and a reason. A new proposal has `status` `"pending"`.
+
+A reviewer then calls `approve(reviewer, reason)` or `reject(reviewer, reason)`. Either call records the reviewer, the reason, and a UTC timestamp (`reviewed_at`), and sets `status` to `"approved"` or `"rejected"`. Both arguments are required and must be non-empty. A proposal can be reviewed once: a second `approve` or `reject` raises `ValueError`, and so does an empty reviewer or reason, which leaves the proposal pending.
+
+Reviewing only records a decision. **Approving does not add the rule to any policy**, and nothing reloads the active policy. For an approved proposal, `to_policy_rule(rule_id)` returns the rule as a plain dict in the policy file format, so a person can paste it into the policy file, choose a new policy version, and test it. It raises `ValueError` for a proposal that is not approved. `to_dict()` includes `status` and a `review` object (`null` while pending).
 
 ```python
 from policy_engine import Policy, PolicyEngine, ReviewQueue, RuleProposal, TaskContract
@@ -289,20 +293,66 @@ queue.add(TaskContract("t3", "read", {"user": {"role": "guest"}}).evaluate(Polic
 
 proposal = RuleProposal.from_review_item(
     queue.tasks[0],
-    conditions={"user.role": "guest"},
+    conditions={"user.role": "guest", "action": "read"},
     proposed_effect="deny",
     reason="Guests have no approved access.",
 )
-print(proposal.to_dict()["proposed_effect"], proposal.to_dict()["conditions"])
+print(proposal.status)
+
+proposal.approve("alice", "Guests should not read without review.")
+print(proposal.status, proposal.reviewer, "-", proposal.review_reason)
+
+try:
+    proposal.reject("bob", "Changed my mind.")
+except ValueError as e:
+    print("second review refused:", e)
+
+print(proposal.to_policy_rule("deny-guest-reads"))
 print("active policy rules:", len(policy.rules))
 ```
 
 ```console
-deny {'user.role': 'guest'}
+pending
+approved alice - Guests should not read without review.
+second review refused: Proposal is already approved; only a pending proposal can be reviewed.
+{'id': 'deny-guest-reads', 'outcome': 'deny', 'reason': 'Guests have no approved access.', 'when': {'user.role': 'guest', 'action': 'read'}}
 active policy rules: 3
 ```
 
-`RuleProposal` has no approve or reject method. [`examples/rule_proposal_example.py`](examples/rule_proposal_example.py) shows a rejection as a small dictionary in the script (`"status": "rejected"` with a reason) and checks that the active policy is unchanged: `PYTHONPATH=src python3 examples/rule_proposal_example.py`.
+[`examples/rule_proposal_example.py`](examples/rule_proposal_example.py) rejects one proposal and approves a narrower one, then checks that the active policy is unchanged: `PYTHONPATH=src python3 examples/rule_proposal_example.py`. The `reviewed_at` values differ on every run.
+
+```console
+{
+  "rejected_proposal": {
+    "status": "rejected",
+    "review": {
+      "reviewer": "reviewer-1",
+      "reason": "The proposed rule is broader than this review's evidence.",
+      "reviewed_at": "2026-12-14T03:11:53.121360+00:00"
+    }
+  },
+  "approved_proposal": {
+    "status": "approved",
+    "review": {
+      "reviewer": "reviewer-2",
+      "reason": "Matches the evidence and keeps a person in the loop.",
+      "reviewed_at": "2026-12-14T03:11:53.121417+00:00"
+    }
+  },
+  "approved_rule_as_policy_json": {
+    "id": "review-reader-restricted-reads",
+    "outcome": "escalate",
+    "reason": "Readers reading restricted documents need a person to decide.",
+    "when": {
+      "user.role": "reader",
+      "document.classification": "restricted",
+      "action": "read"
+    }
+  },
+  "active_policy_unchanged": true,
+  "active_policy_rule_count": 3
+}
+```
 
 ### Universal Task Contract example
 
@@ -320,7 +370,7 @@ The sample request is for a restricted document, so the response has `"status": 
 
 **Why fail-closed.** An unmatched request means the policy has not said what to do. Defaulting to allow could approve an action nobody considered. Defaulting to deny is safer but hides gaps in the policy as ordinary refusals. Escalating sends the gap to a person, who can decide the case and, if it recurs, propose a rule.
 
-**Why human-gated proposals.** If reviews updated the policy automatically, one mistaken review could change future decisions for every similar request. Proposals are separate records, so a policy change stays a deliberate, versioned decision. The cost is a manual step between a review and a new rule.
+**Why human-gated proposals.** If reviews updated the policy automatically, one mistaken review could change future decisions for every similar request. Proposals are separate records, so a policy change stays a deliberate, versioned decision, and approval is recorded with who approved it, why, and when. The cost is a manual step between an approval and a new rule.
 
 **Compared with OPA and Cedar.** [Open Policy Agent](https://www.openpolicyagent.org/) (Rego) and [AWS Cedar](https://www.cedarpolicy.com/) are general-purpose authorization engines with expressive policy languages, tooling, and ecosystems, and they are the better fit for large or complex authorization needs. This project trades that expressiveness for a narrower primitive: exact-match rules, three fixed outcomes, fail-closed escalation, evidence attached to every decision, and a built-in review-to-proposal loop. It is meant to be embedded and read in full, not to replace a general policy engine.
 
@@ -328,11 +378,11 @@ The sample request is for a restricted document, so the response has `"status": 
 
 | Risk | What it means here | What the code does today |
 | --- | --- | --- |
-| **False sense of safety** | The engine only sees the fields in the context it is given. Wrong or missing context, or a caller that ignores the decision, can still lead to a wrong outcome. `allow` means "the policy permits this", not "this is safe". | Decisions carry evidence and the policy version so a reviewer can check what was actually evaluated. Conditions use exact equality only (Python `==`, so `true` also equals `1`); there are no ranges, patterns, or set checks. |
+| **False sense of safety** | The engine only sees the fields in the context it is given. Wrong or missing context, or a caller that ignores the decision, can still lead to a wrong outcome. `allow` means "the policy permits this", not "this is safe". | Decisions carry evidence and the policy version so a reviewer can check what was actually evaluated. Conditions use exact equality only (Python `==`, so `true` also equals `1`); there are no ranges, patterns, or set checks. A rule with an empty or missing `when` is rejected when the policy loads, so a catch-all rule cannot be added by accident. |
 | **Escalation fatigue** | Broad policies or noisy inputs can send too many items to review, and reviewers may start approving without reading. | Nothing yet: `ReviewQueue` is in memory with no priorities, deduplication, or persistence. The design position is that uncertain cases stay visible rather than being silently allowed to shrink the queue. |
-| **Policy drift** | Rules go stale as needs change, and rule order affects outcomes. | Every decision records the policy version, and a policy must have a non-empty version. Proposals never apply themselves. There is no policy history or diffing; versioning and testing changes is left to the people maintaining the policy. |
+| **Policy drift** | Rules go stale as needs change, and rule order affects outcomes. | Every decision records the policy version, and a policy must have a non-empty version. Proposals never apply themselves, and approval or rejection is recorded with the reviewer, reason, and time. There is no policy history or diffing; versioning and testing changes is left to the people maintaining the policy. |
 
-Other current limits: policies are plain JSON with no schema beyond the loader's validation, the queue and proposals are not persisted, and there is no built-in approval workflow for proposals (the rejection in the example is recorded by the example script, not by `RuleProposal` itself).
+Other current limits: policies are plain JSON with no schema beyond the loader's validation, and the queue and proposals are not persisted, so review records exist only in memory unless the caller saves `to_dict()` output. The reviewer name is a string the caller supplies; the library does not authenticate reviewers or check that the reviewer differs from whoever created the proposal. There is no tool that applies an approved rule: a person adds it to the policy file and sets a new version.
 
 ## Project layout
 
@@ -362,7 +412,7 @@ The tests use only the standard library (`unittest`). From the project root:
 PYTHONPATH=src python3 -m unittest discover -s tests
 ```
 
-This runs 39 tests (`OK (skipped=1)`; the skipped test checks the installed `policy-engine` console script and is skipped when it is not on `PATH`). CI runs the same suite on Python 3.11, 3.12, and 3.13.
+This runs 54 tests (`OK (skipped=1)`; the skipped test checks the installed `policy-engine` console script and is skipped when it is not on `PATH`). CI runs the same suite on Python 3.11, 3.12, and 3.13.
 
 ## Further reading
 

@@ -52,13 +52,13 @@ and the decision response format, then adapt a request for evaluation.
   example that evaluates the universal request.
 - `examples/review_queue_example.py` — demonstrates escalating and queuing a
   task for review.
-- `examples/rule_proposal_example.py` — demonstrates creating and rejecting a
-  proposal while leaving the active policy unchanged.
+- `examples/rule_proposal_example.py` — demonstrates rejecting one proposal and
+  approving another while leaving the active policy unchanged.
 - `examples/document-access.json` — another sample policy.
 - `tests/test_engine.py` — policy validation and decision tests.
 - `tests/test_task_contract.py` — task evaluation and status tests.
 - `tests/test_review_queue.py` — review queue behavior tests.
-- `tests/test_rule_proposal.py` — proposal creation and validation tests.
+- `tests/test_rule_proposal.py` — proposal creation, validation, and review tests.
 - `pyproject.toml` — package metadata, Python requirement, and console command.
 - `README.md` — project overview and instructions for running the examples.
 - `DESIGN_NOTES.md` — system boundaries, escalation rationale, review loop, and

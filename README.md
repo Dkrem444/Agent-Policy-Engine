@@ -6,6 +6,23 @@ A small, embeddable, zero-dependency Python policy engine that answers every AI 
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
+## What is this for?
+
+**It's guardrails for AI agents.** Before an agent does something (deletes a file, sends an email, issues a refund), it asks the engine, and the engine answers one of three things: go ahead, no, or ask a person first. Anything the rules don't cover goes to a person, so the agent never quietly does something nobody planned for. Every answer says which rule decided it and why.
+
+**Why that helps:** most people either babysit an agent's every step or don't let it do real work at all. With this, routine actions just happen, dangerous ones are blocked, and only the uncertain ones wait in a review list. When you keep approving the same kind of request, you can turn it into a rule, so over time the agent needs you less.
+
+**Where it fits:**
+
+- **Personal and work assistants.** Reading and drafting are allowed, but emailing outside your company or deleting files waits for you.
+- **Coding agents.** Editing code and running tests are allowed, but deploys and destructive shell commands are escalated.
+- **Customer support.** Small refunds go through, large ones go to a person, and account deletion is denied.
+- **Spending.** Purchases under a budget are allowed, and anything bigger or from a new vendor needs approval.
+- **Prompt-injection defense.** If a document tricks the agent into sending data somewhere, the rule still blocks it. The [guarded agent demo](docs/guarded-agent.md) shows exactly this.
+- **Audit trails.** Every decision records the rule and policy version behind it, so you can show later why an action was allowed.
+
+It's a small library you drop into your own agent code, not a hosted service. It works best for a short list of clear, explicit rules.
+
 ## The problem
 
 AI agents read files, change records, send messages, and call APIs, often faster than a person can check each step. A plain yes/no check forces every case into "permitted" or "blocked", including cases the policy never anticipated, and it rarely records *why* it decided. This engine adds a third outcome, `escalate`, meaning "a person should decide". It returns that outcome whenever no rule matches, and every decision carries the rule, the policy version, and the conditions that were checked, so the decision can be audited later.

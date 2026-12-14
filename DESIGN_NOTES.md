@@ -49,8 +49,11 @@ JSON queue file. For each item a reviewer can:
 - **reject** a pending proposal or dismiss the item.
 
 Every action records the reviewer, reason, and UTC time in the queue file.
-Writes are atomic (temporary file, then `os.replace`), but there is no locking,
-so one command should write a queue file at a time.
+Writes are atomic (temporary file, then `os.replace`). Every command that
+reads or changes the queue holds an exclusive lock on `<queue>.lock` for the
+whole read, change, and write; `ReviewQueue.locked()` does the same in Python.
+A lock is removed automatically only if it names this host and its process is
+no longer running; otherwise it is left alone and a waiting command times out.
 
 Placement and versioning are fixed so that results are predictable: a new rule
 goes just before the rule that currently decides the request (or at the end

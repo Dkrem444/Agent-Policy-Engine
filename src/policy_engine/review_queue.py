@@ -10,13 +10,15 @@ new policy file, and only when a reviewer asks for it.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
 from ._files import write_json_atomic
+from ._lock import QueueLock, QueueLockTimeout, lock_path_for
 from .engine import Outcome, PolicyEngine
 from .policy_update import (
     build_policy_with_rule,
@@ -311,6 +313,27 @@ class ReviewQueue:
         write_json_atomic(target, self.to_dict())
         self.path = target
         return target
+
+    @classmethod
+    @contextmanager
+    def locked(
+        cls,
+        path: str | Path,
+        *,
+        timeout: float | None = None,
+        missing_ok: bool = False,
+    ) -> Iterator[ReviewQueue]:
+        """Load a queue under an exclusive lock, and save it if the block succeeds.
+
+        The lock is the sidecar file ``<path>.lock``, held from before the queue is
+        read until after it is written, so two processes cannot overwrite each
+        other's changes. If the block raises, nothing is saved. The lock is
+        always released. See ``policy_engine._lock`` for the stale-lock rule.
+        """
+        with QueueLock(path, timeout):
+            queue = cls.load(path, missing_ok=missing_ok)
+            yield queue
+            queue.save(path)
 
     # -- review actions -----------------------------------------------------
     def _pending_item(self, item_id: str) -> ReviewItem:

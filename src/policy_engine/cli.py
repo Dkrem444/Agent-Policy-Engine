@@ -172,36 +172,40 @@ def _evaluate(args: argparse.Namespace) -> int:
     decision = PolicyEngine(policy).evaluate(context)
     output = decision.to_dict()
     if args.queue is not None:
-        queue = ReviewQueue.load(args.queue, missing_ok=True)
         item_id = None
         if decision.outcome == "escalate":
-            task = TaskResult(
-                task_id=args.task_id or f"req-{uuid.uuid4().hex[:8]}",
-                status="review_required",
-                decision=decision.outcome,
-                reason=decision.reason,
-                matched_rule_ids=decision.matched_rule_ids,
-                policy_version=decision.policy_version,
-                policy_name=decision.policy_name,
-                evidence=decision.evidence,
-            )
-            item_id = queue.add(task, context=context, policy_file=args.policy).item_id
-            queue.save()
+            # The lock covers reading, adding, and saving the queue.
+            with ReviewQueue.locked(args.queue, missing_ok=True) as queue:
+                task = TaskResult(
+                    task_id=args.task_id or f"req-{uuid.uuid4().hex[:8]}",
+                    status="review_required",
+                    decision=decision.outcome,
+                    reason=decision.reason,
+                    matched_rule_ids=decision.matched_rule_ids,
+                    policy_version=decision.policy_version,
+                    policy_name=decision.policy_name,
+                    evidence=decision.evidence,
+                )
+                item_id = queue.add(task, context=context, policy_file=args.policy).item_id
         output["review_item_id"] = item_id
     _print(output)
     return 0
 
 
 def _review(args: argparse.Namespace) -> int:
+    with ReviewQueue.locked(args.queue) as queue:
+        output = _run_review(args, queue)
+    _print(output)
+    return 0
+
+
+def _run_review(args: argparse.Namespace, queue: ReviewQueue) -> Any:
     command = args.review_command
-    queue = ReviewQueue.load(args.queue)
     if command == "list":
         items = queue.items if args.all else queue.pending()
-        _print({"items": [item.summary() for item in items]})
-        return 0
+        return {"items": [item.summary() for item in items]}
     if command == "show":
-        _print(queue.get(args.item_id).to_dict())
-        return 0
+        return queue.get(args.item_id).to_dict()
 
     if command == "decide":
         item = queue.decide(
@@ -234,16 +238,12 @@ def _review(args: argparse.Namespace) -> int:
         )
     else:  # reject
         item = queue.reject(args.item_id, reviewer=args.reviewer, reason=args.reason)
-    queue.save()
-    _print(
-        {
-            "item_id": item.item_id,
-            "status": item.status,
-            "resolution": item.resolution,
-            "proposal": _proposal_summary(item),
-        }
-    )
-    return 0
+    return {
+        "item_id": item.item_id,
+        "status": item.status,
+        "resolution": item.resolution,
+        "proposal": _proposal_summary(item),
+    }
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -44,6 +44,7 @@ and the decision response format, then adapt a request for evaluation.
 - `src/policy_engine/policy_update.py` — version bump, rule placement, and
   building the new policy file for `add-rule`.
 - `src/policy_engine/_files.py` — atomic JSON file writes.
+- `src/policy_engine/_lock.py` — exclusive lock file for review queues.
 - `src/policy_engine/rule_proposal.py` — human-authored, non-applying policy
   proposals.
 - `src/policy_engine/cli.py` — command-line entry point: `evaluate` and the
@@ -76,6 +77,10 @@ and the decision response format, then adapt a request for evaluation.
 - `tests/test_review_cli.py` — review commands end to end in a temporary folder.
 - `tests/test_universal_contract.py` — universal request loading, adaptation,
   and response tests.
+- `docs/handling-escalations.md` — full escalation walkthrough, queue file
+  format, and locking.
+- `tests/test_queue_lock.py` — lock, timeout, stale-lock, and concurrent
+  writer tests.
 - `pyproject.toml` — package metadata, Python requirement, and console command.
 - `README.md` — project overview and instructions for running the examples.
 - `DESIGN_NOTES.md` — system boundaries, escalation rationale, review loop, and

@@ -249,5 +249,105 @@ class RuleProposalReviewTests(unittest.TestCase):
         self.assertNotIn("extra", self.proposal.conditions)
 
 
+class RuleProposalSelfReviewTests(unittest.TestCase):
+    def make(self, proposed_by: str | None = "alice") -> RuleProposal:
+        policy = Policy.from_mapping({"name": "review-policy", "version": "1.0", "rules": []})
+        result = TaskContract(
+            "task-guest", "read", {"user": {"role": "guest"}}
+        ).evaluate(PolicyEngine(policy))
+        kwargs = {} if proposed_by is None else {"proposed_by": proposed_by}
+        return RuleProposal.from_review_item(
+            result,
+            conditions={"user.role": "guest"},
+            proposed_effect="deny",
+            reason="Guests may not read.",
+            **kwargs,
+        )
+
+    def test_proposed_by_is_optional_and_defaults_to_none(self) -> None:
+        proposal = self.make(None)
+        self.assertIsNone(proposal.proposed_by)
+        proposal.approve("alice", "Fine.")
+        self.assertEqual(proposal.status, "approved")
+
+    def test_proposed_by_is_recorded_and_trimmed(self) -> None:
+        self.assertEqual(self.make("  alice ").proposed_by, "alice")
+
+    def test_empty_proposed_by_is_rejected(self) -> None:
+        for value in ("", "   ", 7):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "proposed_by"):
+                    self.make(value)  # type: ignore[arg-type]
+
+    def test_proposer_cannot_approve_own_proposal(self) -> None:
+        for reviewer in ("alice", "Alice", "  ALICE  ", "alice\t"):
+            with self.subTest(reviewer=reviewer):
+                proposal = self.make("Alice")
+                with self.assertRaisesRegex(ValueError, "cannot be approved by the person"):
+                    proposal.approve(reviewer, "Looks good.")
+                # The refused approval leaves the proposal pending.
+                self.assertEqual(proposal.status, "pending")
+                self.assertIsNone(proposal.reviewer)
+
+        proposal = self.make("Alice Smith")
+        with self.assertRaises(ValueError):
+            proposal.approve("alice   smith", "Looks good.")
+
+    def test_someone_else_can_approve(self) -> None:
+        proposal = self.make("alice")
+        proposal.approve("bob", "Looks good.")
+        self.assertEqual(proposal.status, "approved")
+        self.assertEqual(proposal.reviewer, "bob")
+
+    def test_proposer_can_reject_own_proposal(self) -> None:
+        proposal = self.make("alice")
+        proposal.reject("Alice", "Withdrawing; too broad.")
+        self.assertEqual(proposal.status, "rejected")
+
+    def test_to_dict_includes_proposed_by(self) -> None:
+        self.assertEqual(self.make("alice").to_dict()["proposed_by"], "alice")
+        self.assertIsNone(self.make(None).to_dict()["proposed_by"])
+
+
+class RuleProposalFromDictTests(unittest.TestCase):
+    def make(self) -> RuleProposal:
+        policy = Policy.from_mapping({"name": "p", "version": "1", "rules": []})
+        result = TaskContract("t", "read", {}).evaluate(PolicyEngine(policy))
+        return RuleProposal.from_review_item(
+            result, conditions={"action": "read"}, proposed_effect="deny",
+            reason="No reads.", proposed_by="pat",
+        )
+
+    def test_round_trip_for_each_status(self) -> None:
+        pending = self.make()
+        approved = self.make()
+        approved.approve("lee", "Fine.")
+        rejected = self.make()
+        rejected.reject("lee", "No.")
+        for proposal in (pending, approved, rejected):
+            with self.subTest(status=proposal.status):
+                restored = RuleProposal.from_dict(json.loads(json.dumps(proposal.to_dict())))
+                self.assertEqual(restored.to_dict(), proposal.to_dict())
+                self.assertEqual(restored, proposal)
+
+    def test_inconsistent_review_data_is_rejected(self) -> None:
+        good = self.make()
+        good.approve("lee", "Fine.")
+        data = good.to_dict()
+        cases = {
+            "not an object": [],
+            "missing field": {k: v for k, v in data.items() if k != "conditions"},
+            "unknown status": dict(data, status="maybe"),
+            "approved without review": dict(data, review=None),
+            "pending with review": dict(data, status="pending"),
+            "empty reviewer": dict(data, review=dict(data["review"], reviewer=" ")),
+            "conditions not an object": dict(data, conditions=["action"]),
+        }
+        for label, value in cases.items():
+            with self.subTest(case=label):
+                with self.assertRaises(ValueError):
+                    RuleProposal.from_dict(value)
+
+
 if __name__ == "__main__":
     unittest.main()

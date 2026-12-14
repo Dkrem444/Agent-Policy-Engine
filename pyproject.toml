@@ -5,10 +5,33 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "policy-engine"
 version = "0.1.0"
-description = "A small, dependency-free rule-based policy evaluation library."
+description = "A small, zero-dependency, fail-closed three-state (allow/deny/escalate) policy engine for AI agent actions, with evidence on every decision."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
+keywords = [
+    "ai-agents",
+    "policy-engine",
+    "authorization",
+    "guardrails",
+    "human-in-the-loop",
+    "audit",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+]
+
+[project.urls]
+Homepage = "https://github.com/Dkrem444/Agent-Policy-Engine"
+Repository = "https://github.com/Dkrem444/Agent-Policy-Engine"
+Issues = "https://github.com/Dkrem444/Agent-Policy-Engine/issues"
 
 [project.scripts]
 policy-engine = "policy_engine.cli:main"

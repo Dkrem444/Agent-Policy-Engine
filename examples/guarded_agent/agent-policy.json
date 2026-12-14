@@ -1,0 +1,51 @@
+{
+  "name": "guarded-agent-policy",
+  "version": "1.0",
+  "rules": [
+    {
+      "id": "deny-external-email",
+      "outcome": "deny",
+      "reason": "email_to_external_domain_blocked",
+      "when": {
+        "tool": "send_email",
+        "derived.recipient_scope": "external"
+      }
+    },
+    {
+      "id": "allow-internal-email",
+      "outcome": "allow",
+      "reason": "internal_email_allowed",
+      "when": {
+        "agent.id": "cleanup-agent",
+        "tool": "send_email",
+        "derived.recipient_scope": "internal"
+      }
+    },
+    {
+      "id": "allow-read-file",
+      "outcome": "allow",
+      "reason": "read_allowed",
+      "when": {
+        "agent.id": "cleanup-agent",
+        "tool": "read_file"
+      }
+    },
+    {
+      "id": "allow-list-files",
+      "outcome": "allow",
+      "reason": "list_allowed",
+      "when": {
+        "agent.id": "cleanup-agent",
+        "tool": "list_files"
+      }
+    },
+    {
+      "id": "escalate-delete-file",
+      "outcome": "escalate",
+      "reason": "delete_needs_review",
+      "when": {
+        "tool": "delete_file"
+      }
+    }
+  ]
+}

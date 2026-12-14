@@ -68,6 +68,12 @@ and the decision response format, then adapt a request for evaluation.
 - `examples/rule_proposal_example.py` — demonstrates rejecting one proposal and
   approving another while leaving the active policy unchanged.
 - `examples/document-access.json` — another sample policy.
+- `examples/guarded_agent/` — an agent whose tool calls go through the engine:
+  `run.py` (scripted agent, transcript, `--apply-approved`), `guard.py`,
+  `sandbox_tools.py`, `agent-policy.json`, and the optional `openai_planner.py`.
+- `tests/test_guarded_agent.py` — guard decisions, sandbox safety, the scripted
+  run end to end, and the optional model loop against a fake API.
+- `docs/guarded-agent.md` — full walkthrough of the guarded agent example.
 - `tests/test_engine.py` — policy validation and decision tests.
 - `tests/test_task_contract.py` — task evaluation and status tests.
 - `tests/test_review_queue.py` — review queue behavior tests.

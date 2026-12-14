@@ -501,6 +501,8 @@ The engine works on its own from files: no server, database, or app. In three st
 | `review propose ID --queue FILE --outcome ... [--when JSON] --proposed-by NAME --reason TEXT` | Optional: record a rule for someone else to approve (`add-rule`) or reject. |
 | `review reject ID --queue FILE --reviewer NAME --reason TEXT` | Reject the item's pending proposal (the item stays open), or, if there is none, dismiss the item: it is closed with no decision and is never treated as allowed. |
 
+**Working alone?** You can approve your own rules. Run `review add-rule` with just `--reviewer`, and the rule is written in one step. The self-approval check only applies when you opt into a two-person process, where one person records a rule with `review propose --proposed-by` and someone else must approve it.
+
 Every action records the reviewer, the reason, and a UTC timestamp. Nothing changes a policy automatically. Full walkthrough with real output, how `add-rule` places and versions rules, the queue file format, and locking: [docs/handling-escalations.md](docs/handling-escalations.md).
 
 ## Design decisions and tradeoffs

@@ -46,6 +46,12 @@ class Rule:
     def __post_init__(self) -> None:
         # Keep the three-outcome contract even when callers build rules directly.
         _read_outcome(self.outcome, f"Rule '{self.rule_id}' 'outcome'")
+        # A rule with no conditions would match every request, so it is rejected.
+        if not self.conditions:
+            raise PolicyValidationError(
+                f"Rule '{self.rule_id}' 'when' must contain at least one condition; "
+                "an empty 'when' would match every request."
+            )
 
     def evaluate(self, context: Mapping[str, Any]) -> tuple[bool, dict[str, Any]]:
         """Return whether this rule matches and evidence for every condition."""
@@ -140,7 +146,14 @@ class Policy:
 
             conditions = raw_rule.get("when")
             if not isinstance(conditions, Mapping):
-                raise PolicyValidationError(f"{location} 'when' must be a JSON object.")
+                raise PolicyValidationError(
+                    f"{location} 'when' is required and must be a JSON object."
+                )
+            if not conditions:
+                raise PolicyValidationError(
+                    f"{location} 'when' must contain at least one condition; "
+                    "an empty 'when' would match every request."
+                )
             for path in conditions:
                 if (
                     not isinstance(path, str)

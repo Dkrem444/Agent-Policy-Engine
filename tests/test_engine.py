@@ -1,4 +1,5 @@
 import unittest
+from pathlib import Path
 
 from policy_engine import Policy, PolicyEngine, PolicyValidationError, Rule
 
@@ -117,18 +118,59 @@ class PolicyEngineTests(unittest.TestCase):
         self.assertEqual(decision.reason, "restricted_document")
         self.assertEqual(decision.matched_rule_ids, ("restricted-needs-review",))
 
-    def test_empty_condition_matches_every_context(self) -> None:
-        policy = Policy.from_mapping(
-            {
-                "name": "always-allow",
-                "version": "1",
-                "rules": [
-                    {"id": "allow-all", "outcome": "allow", "when": {}}
-                ],
-            }
-        )
+    def test_empty_when_is_rejected(self) -> None:
+        # An empty 'when' would match every request, so the loader refuses it.
+        with self.assertRaisesRegex(PolicyValidationError, "at least one condition"):
+            Policy.from_mapping(
+                {
+                    "name": "always-allow",
+                    "version": "1",
+                    "rules": [{"id": "allow-all", "outcome": "allow", "when": {}}],
+                }
+            )
 
-        self.assertEqual(PolicyEngine(policy).evaluate({}).outcome, "allow")
+    def test_missing_when_is_rejected(self) -> None:
+        with self.assertRaisesRegex(PolicyValidationError, "'when' is required"):
+            Policy.from_mapping(
+                {
+                    "name": "no-when",
+                    "version": "1",
+                    "rules": [{"id": "allow-all", "outcome": "allow"}],
+                }
+            )
+
+    def test_non_object_when_is_rejected(self) -> None:
+        with self.assertRaisesRegex(PolicyValidationError, "'when' is required"):
+            Policy.from_mapping(
+                {
+                    "name": "bad-when",
+                    "version": "1",
+                    "rules": [{"id": "r", "outcome": "allow", "when": ["a"]}],
+                }
+            )
+
+    def test_empty_when_error_names_the_rule_position(self) -> None:
+        with self.assertRaisesRegex(PolicyValidationError, "index 1.*at least one"):
+            Policy.from_mapping(
+                {
+                    "name": "second-rule-empty",
+                    "version": "1",
+                    "rules": [
+                        {"id": "ok", "outcome": "deny", "when": {"a": 1}},
+                        {"id": "bad", "outcome": "allow", "when": {}},
+                    ],
+                }
+            )
+
+    def test_direct_rule_construction_rejects_empty_conditions(self) -> None:
+        with self.assertRaisesRegex(PolicyValidationError, "at least one condition"):
+            Rule("allow-all", "allow", {}, "matches everything")
+
+    def test_shipped_example_policies_still_load(self) -> None:
+        examples = Path(__file__).resolve().parent.parent / "examples"
+        for name in ("sample-policy.json", "document-access.json"):
+            with self.subTest(policy=name):
+                self.assertTrue(Policy.from_json_file(examples / name).rules)
 
     def test_duplicate_rule_ids_are_rejected(self) -> None:
         with self.assertRaisesRegex(PolicyValidationError, "duplicated"):
@@ -137,8 +179,8 @@ class PolicyEngineTests(unittest.TestCase):
                     "name": "invalid",
                     "version": "1",
                     "rules": [
-                        {"id": "same", "outcome": "allow", "when": {}},
-                        {"id": "same", "outcome": "deny", "when": {}},
+                        {"id": "same", "outcome": "allow", "when": {"a": 1}},
+                        {"id": "same", "outcome": "deny", "when": {"a": 1}},
                     ],
                 }
             )

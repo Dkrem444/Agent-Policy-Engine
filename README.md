@@ -113,12 +113,11 @@ flowchart LR
     O --> D[Decision with reason,<br/>matched rule, policy version,<br/>and evidence]
     F --> D
     D -->|authorized / blocked| X[Caller proceeds or stops]
-    D -->|review_required| Q[ReviewQueue]
-    Q --> H[Human review]
-    H --> P[RuleProposal]
-    P --> R{Reviewer decides}
-    R -->|approve| U[Approval recorded,<br/>then a person updates the policy manually]
-    R -->|reject| J[Rejection recorded]
+    D -->|review_required| Q[ReviewQueue<br/>in memory or review.json]
+    Q --> H{Reviewer}
+    H -->|decide| K[Allow or deny this request only,<br/>policy unchanged]
+    H -->|add-rule| P[RuleProposal approved,<br/>new policy file written,<br/>old file untouched]
+    H -->|reject| J[Proposal rejected<br/>or item dismissed]
 ```
 
 - **Three states only.** A decision is `allow`, `deny`, or `escalate`. Policy loading and direct `Rule` construction reject any other outcome.
@@ -126,8 +125,8 @@ flowchart LR
 - **Fail-closed on no match.** If no rule matches, the result is `escalate` with reason `no_matching_rule` and an empty `matched_rule_ids` list. An uncovered case is never allowed by default.
 - **Evidence on every decision.** Each decision records `outcome`, `reason`, `matched_rule_ids`, `policy_version`, the policy name, and `evidence`: the rules checked up to and including the deciding rule, with each condition's expected and actual values.
 - **TaskContract** wraps a task ID, an action, and its details, evaluates them, and maps the outcome to a status: `allow` → `authorized`, `deny` → `blocked`, `escalate` → `review_required`. [`UniversalTaskContract`](#universal-task-contract) is a portable request shape for outside callers, adapted to `TaskContract`.
-- **ReviewQueue** is an in-memory, arrival-ordered queue. It accepts only results with status `review_required` and rejects anything else.
-- **RuleProposal** records a human's suggested rule from a queued review item: the original decision, conditions, a proposed effect, and a reason. It can only be created from a `review_required` result. A reviewer approves or rejects it once with `approve()` or `reject()`, which record the reviewer, reason, and time. A proposer named in `proposed_by` cannot approve their own proposal. Neither call changes the active policy; an approved rule is added by a person editing the policy file. [`examples/rule_proposal_example.py`](examples/rule_proposal_example.py) shows both.
+- **ReviewQueue** is an arrival-ordered queue, in memory or saved to a JSON file. It accepts only results with status `review_required` and rejects anything else. Each item can be decided once, given a rule, or rejected, and every action records the reviewer, reason, and time.
+- **RuleProposal** records a human's suggested rule from a queued review item: the original decision, conditions, a proposed effect, and a reason. It can only be created from a `review_required` result. A reviewer approves or rejects it once with `approve()` or `reject()`, which record the reviewer, reason, and time. A proposer named in `proposed_by` cannot approve their own proposal. Neither call changes the active policy. `review add-rule` writes an approved rule to a new policy file when a reviewer runs it. [`examples/rule_proposal_example.py`](examples/rule_proposal_example.py) shows both.
 
 The engine only evaluates. The calling application decides whether to honor the result; [`examples/agent_action_example.py`](examples/agent_action_example.py) shows an agent that proceeds only when authorized, queues escalated tasks, and stops denied ones.
 
@@ -185,7 +184,7 @@ policy-engine evaluate examples/sample-policy.json \
 }
 ```
 
-The CLI exits `0` when it produces a decision, whatever the outcome, and `2` on an input error such as malformed JSON, a non-object context, or a missing or invalid policy file:
+With `--queue FILE`, an escalated decision is also added to a review queue file and the output gains a `review_item_id` (see [Handling escalations](#handling-escalations)). The CLI exits `0` when it produces a decision, whatever the outcome, and `2` on an input error such as malformed JSON, a non-object context, or a missing or invalid policy file:
 
 ```console
 $ policy-engine evaluate examples/sample-policy.json --context '{bad'
@@ -252,7 +251,7 @@ Tasks in ReviewQueue: 1
 
 ### ReviewQueue
 
-`ReviewQueue` holds evaluated tasks that need a person. It accepts only `TaskResult` items with status `review_required` and raises `ValueError` for any other status. It keeps tasks in memory, in the order they were added, and exposes them as `queue.tasks`. It is not saved to disk.
+`ReviewQueue` holds evaluated tasks that need a person. It accepts only `TaskResult` items with status `review_required` and raises `ValueError` for any other status. It keeps tasks in the order they were added and exposes them as `queue.tasks`. By default it lives in memory; `save(path)` and `ReviewQueue.load(path)` keep it in a JSON file. See [Handling escalations](#handling-escalations) for the file format and the review commands.
 
 ```python
 from policy_engine import Policy, PolicyEngine, ReviewQueue, TaskContract
@@ -275,6 +274,32 @@ rejected: Only tasks with status 'review_required' can be queued.
 ```
 
 Full example: `PYTHONPATH=src python3 examples/review_queue_example.py`.
+
+Saved to a file, each queued item gets a stable ID, and review actions are recorded on it. Pass the request's `context` when adding, so a rule added later can be checked against the original request:
+
+```python
+import tempfile
+from pathlib import Path
+
+from policy_engine import Policy, PolicyEngine, ReviewQueue, TaskContract
+
+engine = PolicyEngine(Policy.from_json_file("examples/sample-policy.json"))
+details = {"user": {"role": "guest"}}
+result = TaskContract("t3", "read", details).evaluate(engine)
+
+path = Path(tempfile.mkdtemp()) / "review.json"
+queue = ReviewQueue.load(path, missing_ok=True)
+item = queue.add(result, context={**details, "task_id": "t3", "action": "read"})
+queue.decide(item.item_id, "deny", reviewer="dana", reason="Guests need an account.")
+queue.save()
+
+saved = ReviewQueue.load(path).get(item.item_id)
+print(saved.item_id, saved.status, saved.resolution["decision"], saved.resolution["reviewer"])
+```
+
+```console
+esc-1 decided deny dana
+```
 
 ### RuleProposal
 
@@ -393,6 +418,283 @@ PYTHONPATH=src python3 examples/universal_task_contract_example.py
 
 The sample request is for a restricted document, so the response has `"status": "review_required"` and `"decision": "escalate"`.
 
+## Handling escalations
+
+The engine works on its own from files: no server, database, or app. `evaluate --queue` records each escalation in a review queue file, and a person handles each item with the `policy-engine review` commands:
+
+| Command | What it does |
+| --- | --- |
+| `review list --queue FILE [--all]` | Pending items (or all items) with the reason, matched rule, and the request fields the policy checked. |
+| `review show ID --queue FILE` | One item in full: decision, evidence, original request, proposals, and resolution. |
+| `review decide ID --queue FILE --allow\|--deny --reviewer NAME --reason TEXT` | Allow or deny **this one request**. The policy does not change. |
+| `review add-rule ID --queue FILE --policy POLICY --outcome allow\|deny\|escalate [--when JSON] --reviewer NAME --reason TEXT` | Approve a rule for this kind of request and write it to a **new** policy file. Options: `--rule-id`, `--rule-reason`, `--position N`, `--new-version V`, `--out PATH`, `--overwrite`, `--proposed-by NAME`. |
+| `review propose ID --queue FILE --outcome ... [--when JSON] --proposed-by NAME --reason TEXT` | Optional: record a rule for someone else to approve (`add-rule`) or reject. |
+| `review reject ID --queue FILE --reviewer NAME --reason TEXT` | Reject the item's pending proposal (the item stays open), or, if there is none, dismiss the item: it is closed with no decision and is never treated as allowed. |
+
+Every action records the reviewer, the reason, and a UTC timestamp in the queue file. Nothing is applied automatically: a policy only changes when a reviewer runs `add-rule`, and even then the result is a new file. The agent keeps using the old policy until someone points it at the new one. All commands print JSON and exit `0` on success and `2` on an input error, such as an unknown item ID, an item that is already handled, an invalid policy, or an empty `when`; nothing is written when a command fails.
+
+### Walkthrough
+
+Copy the sample policy into a scratch folder and work there. Timestamps differ on every run, and the long `evidence` objects from `evaluate` are shortened here; everything else is the real output.
+
+```bash
+DEMO=$(mktemp -d)
+cp examples/sample-policy.json "$DEMO/policy.json"
+cd "$DEMO"
+```
+
+Three requests escalate, so they go into `review.json` as `esc-1` to `esc-3`. A request that is allowed or denied is not queued, and its `review_item_id` is `null`.
+
+```console
+$ policy-engine evaluate policy.json --queue review.json --task-id guest-read \
+    --context '{"user":{"role":"guest","suspended":false},"document":{"classification":"public"},"action":"read"}'
+{
+  "outcome": "escalate",
+  "reason": "no_matching_rule",
+  "matched_rule_ids": [],
+  "policy_version": "1.0",
+  "policy": "sample-access-policy",
+  "evidence": { "evaluated_rules": [ ... 3 rules, trimmed here ... ] },
+  "review_item_id": "esc-1"
+}
+```
+
+```console
+$ policy-engine evaluate policy.json --queue review.json --task-id restricted-read \
+    --context '{"user":{"role":"reader","suspended":false},"document":{"classification":"restricted"},"action":"read"}'
+{
+  "outcome": "escalate",
+  "reason": "restricted_document_needs_review",
+  "matched_rule_ids": [
+    "escalate-restricted-documents"
+  ],
+  "policy_version": "1.0",
+  "policy": "sample-access-policy",
+  "evidence": { "evaluated_rules": [ ... 2 rules, trimmed here ... ] },
+  "review_item_id": "esc-2"
+}
+```
+
+```console
+$ policy-engine evaluate policy.json --queue review.json --task-id reader-delete \
+    --context '{"user":{"role":"reader","suspended":false},"document":{"classification":"public"},"action":"delete"}'
+{
+  "outcome": "escalate",
+  "reason": "no_matching_rule",
+  "matched_rule_ids": [],
+  "policy_version": "1.0",
+  "policy": "sample-access-policy",
+  "evidence": { "evaluated_rules": [ ... 3 rules, trimmed here ... ] },
+  "review_item_id": "esc-3"
+}
+```
+
+See what is waiting. `checked_fields` are the request values the policy looked at:
+
+```console
+$ policy-engine review list --queue review.json
+{
+  "items": [
+    {
+      "id": "esc-1",
+      "status": "pending",
+      "created_at": "2026-12-14T03:43:49.670870+00:00",
+      "task_id": "guest-read",
+      "reason": "no_matching_rule",
+      "matched_rule_ids": [],
+      "policy": "sample-access-policy",
+      "policy_version": "1.0",
+      "checked_fields": {
+        "user.suspended": false,
+        "document.classification": "public",
+        "user.role": "guest",
+        "action": "read"
+      },
+      "missing_fields": [],
+      "pending_proposal": false
+    },
+    {
+      "id": "esc-2",
+      "status": "pending",
+      "created_at": "2026-12-14T03:43:49.726963+00:00",
+      "task_id": "restricted-read",
+      "reason": "restricted_document_needs_review",
+      "matched_rule_ids": [
+        "escalate-restricted-documents"
+      ],
+      "policy": "sample-access-policy",
+      "policy_version": "1.0",
+      "checked_fields": {
+        "user.suspended": false,
+        "document.classification": "restricted"
+      },
+      "missing_fields": [],
+      "pending_proposal": false
+    },
+    {
+      "id": "esc-3",
+      "status": "pending",
+      "created_at": "2026-12-14T03:43:49.785290+00:00",
+      "task_id": "reader-delete",
+      "reason": "no_matching_rule",
+      "matched_rule_ids": [],
+      "policy": "sample-access-policy",
+      "policy_version": "1.0",
+      "checked_fields": {
+        "user.suspended": false,
+        "document.classification": "public",
+        "user.role": "reader",
+        "action": "delete"
+      },
+      "missing_fields": [],
+      "pending_proposal": false
+    }
+  ]
+}
+```
+
+**Add a rule** for `esc-1`: guests may read public documents. The command writes `policy.v1.1.json`, re-evaluates the original request against it, and shows the new outcome. `policy.json` is not changed.
+
+```console
+$ policy-engine review add-rule esc-1 --queue review.json --policy policy.json \
+    --outcome allow --when '{"user.role":"guest","action":"read","document.classification":"public"}' \
+    --rule-reason guest_can_read_public --reviewer dana --reason "Guests may read public documents."
+{
+  "item_id": "esc-1",
+  "status": "rule_added",
+  "resolution": {
+    "action": "add_rule",
+    "reviewer": "dana",
+    "reason": "Guests may read public documents.",
+    "at": "2026-12-14T03:43:49.898202+00:00",
+    "rule": {
+      "id": "review-esc-1",
+      "outcome": "allow",
+      "reason": "guest_can_read_public",
+      "when": {
+        "user.role": "guest",
+        "action": "read",
+        "document.classification": "public"
+      }
+    },
+    "position": 3,
+    "policy_file": "policy.json",
+    "old_version": "1.0",
+    "new_policy_file": "policy.v1.1.json",
+    "new_version": "1.1",
+    "new_decision": {
+      "outcome": "allow",
+      "reason": "guest_can_read_public",
+      "matched_rule_ids": [
+        "review-esc-1"
+      ],
+      "policy_version": "1.1"
+    }
+  },
+  "proposal": {
+    "conditions": {
+      "user.role": "guest",
+      "action": "read",
+      "document.classification": "public"
+    },
+    "proposed_effect": "allow",
+    "reason": "guest_can_read_public",
+    "proposed_by": null,
+    "status": "approved",
+    "review": {
+      "reviewer": "dana",
+      "reason": "Guests may read public documents.",
+      "reviewed_at": "2026-12-14T03:43:49.898202+00:00"
+    }
+  }
+}
+```
+
+The agent's next guest request, evaluated against the new file, is allowed by the new rule:
+
+```console
+$ policy-engine evaluate policy.v1.1.json --context '{"user":{"role":"guest","suspended":false},"document":{"classification":"public"},"action":"read"}'
+{
+  "outcome": "allow",
+  "reason": "guest_can_read_public",
+  "matched_rule_ids": [
+    "review-esc-1"
+  ],
+  "policy_version": "1.1",
+  "policy": "sample-access-policy",
+  "evidence": { "evaluated_rules": [ ... 4 rules, trimmed here ... ] }
+}
+```
+
+**Decide once** for `esc-2`: allow this request only. The restricted-document rule stays as it is.
+
+```console
+$ policy-engine review decide esc-2 --queue review.json --allow \
+    --reviewer dana --reason "Approved for this audit only."
+{
+  "item_id": "esc-2",
+  "status": "decided",
+  "resolution": {
+    "action": "decide",
+    "decision": "allow",
+    "reviewer": "dana",
+    "reason": "Approved for this audit only.",
+    "at": "2026-12-14T03:43:50.007815+00:00"
+  },
+  "proposal": null
+}
+```
+
+**Reject** `esc-3`. It has no pending proposal, so the item is dismissed:
+
+```console
+$ policy-engine review reject esc-3 --queue review.json \
+    --reviewer dana --reason "Agent test request; nothing to decide."
+{
+  "item_id": "esc-3",
+  "status": "dismissed",
+  "resolution": {
+    "action": "dismiss",
+    "reviewer": "dana",
+    "reason": "Agent test request; nothing to decide.",
+    "at": "2026-12-14T03:43:50.059889+00:00"
+  },
+  "proposal": null
+}
+```
+
+Nothing is left to review, and the original policy sits next to the new one:
+
+```console
+$ policy-engine review list --queue review.json
+{
+  "items": []
+}
+```
+
+```console
+$ ls
+policy.json
+policy.v1.1.json
+review.json
+```
+
+### How `add-rule` builds the new policy
+
+- **Conditions.** `--when` sets the rule's conditions. Without it, the rule uses every request field the policy checked (the `checked_fields` shown by `review list`), which is narrow by design. An empty `when` is refused.
+- **Position.** By default the rule goes directly before the rule that decides this request under the current policy, so it takes effect for this request while every rule above it keeps its priority. If no rule matches (as for `esc-1` above), it is appended at the end, so all existing rules, such as `deny-suspended-users`, still come first. `--position N` (0-based) overrides this.
+- **Checks before writing.** The policy must be the one the item was escalated under (same name), the new policy must pass the normal loader checks (including the empty-`when` guard), and the new rule must decide the item's original request. If any check fails, nothing is written and the item stays pending.
+- **Version.** Adding a rule bumps the minor version: `3` → `4`, `1.0` → `1.1`, `1.9` → `1.10`, `1.2.3` → `1.3.0`. Other formats need `--new-version`.
+- **Output file.** The default is `<name>.v<new version>.json` next to the source policy, replacing an existing `.vX` suffix, so `policy.v1.1.json` becomes `policy.v1.2.json`. The command refuses to replace the source policy or any existing file unless `--overwrite` is given.
+- **Rule ID and reason.** The rule ID defaults to `review-<ID>`. The rule's reason, which future decisions will report, is `--rule-reason`, or the review `--reason` if not given.
+- **Two people.** With `review propose --proposed-by pat` followed by `review add-rule` (no `--outcome` or `--when`), the proposal is approved as recorded, and `pat` cannot approve it. `--proposed-by` on `add-rule` itself does the same check in one step.
+
+### The review queue file
+
+`review.json` is plain JSON: `format` (`"policy-engine-review-queue"`), `format_version` (`1`), `next_id`, and `items`. Each item has `id`, `created_at`, `status` (`pending`, `decided`, `rule_added`, or `dismissed`), `task` (the decision with its evidence), `context` (the original request), `policy_file` (as given to `evaluate`), `proposals`, and `resolution` (who did what, when, and why). Item IDs are never reused. Every save writes a temporary file in the same folder and moves it into place with `os.replace`, so a crash never leaves a half-written file. There is no locking, so run one command at a time against a queue file.
+
+The same actions are available in Python on `ReviewQueue`: `decide()`, `propose()`, `add_rule()`, and `reject()`, plus `save()` and `ReviewQueue.load()`.
+
 ## Design decisions and tradeoffs
 
 **Why three states only.** Binary allow/deny forces a default for cases the policy does not cover. A third state makes uncertainty explicit and routable: "we don't know" becomes a review item instead of a hidden allow or a silent block. Keeping the set to exactly three outcomes also keeps decisions easy to read, test, and audit.
@@ -408,10 +710,10 @@ The sample request is for a restricted document, so the response has `"status": 
 | Risk | What it means here | What the code does today |
 | --- | --- | --- |
 | **False sense of safety** | The engine only sees the fields in the context it is given. Wrong or missing context, or a caller that ignores the decision, can still lead to a wrong outcome. `allow` means "the policy permits this", not "this is safe". | Decisions carry evidence and the policy version so a reviewer can check what was actually evaluated. Conditions use exact equality only (Python `==`, so `true` also equals `1`); there are no ranges, patterns, or set checks. A rule with an empty or missing `when` is rejected when the policy loads, so a catch-all rule cannot be added by accident. |
-| **Escalation fatigue** | Broad policies or noisy inputs can send too many items to review, and reviewers may start approving without reading. | Nothing yet: `ReviewQueue` is in memory with no priorities, deduplication, or persistence. The design position is that uncertain cases stay visible rather than being silently allowed to shrink the queue. |
-| **Policy drift** | Rules go stale as needs change, and rule order affects outcomes. | Every decision records the policy version, and a policy must have a non-empty version. Proposals never apply themselves, and approval or rejection is recorded with the reviewer, reason, and time. There is no policy history or diffing; versioning and testing changes is left to the people maintaining the policy. |
+| **Escalation fatigue** | Broad policies or noisy inputs can send too many items to review, and reviewers may start approving without reading. | The queue can be kept in a file and handled from the command line, and a reviewer can turn a recurring escalation into a rule with `review add-rule`, so the same case stops escalating. There are no priorities, deduplication, or notifications. The design position is that uncertain cases stay visible rather than being silently allowed to shrink the queue. |
+| **Policy drift** | Rules go stale as needs change, and rule order affects outcomes. | Every decision records the policy version, and a policy must have a non-empty version. Proposals never apply themselves, and approval or rejection is recorded with the reviewer, reason, and time. `review add-rule` writes a new file with a bumped version and never edits the old one unless told to, and the queue file records which item led to which rule. There is no policy diffing or history beyond those files. |
 
-Other current limits: policies are plain JSON with no schema beyond the loader's validation, and the queue and proposals are not persisted, so review records exist only in memory unless the caller saves `to_dict()` output. The reviewer and `proposed_by` names are strings the caller supplies; the library does not authenticate anyone. When `proposed_by` is given, self-approval is refused, but if it is left out, the library cannot tell who proposed the rule. Name matching is textual, so `alice` and `alice@example.com` count as different people. There is no tool that applies an approved rule: a person adds it to the policy file and sets a new version.
+Other current limits: policies are plain JSON with no schema beyond the loader's validation. The review queue is saved only in file mode (`--queue` or `save()`); an in-memory `ReviewQueue` is lost when the process ends. The queue file has no locking, so two commands writing it at the same moment can lose an update. The reviewer and `proposed_by` names are strings the caller supplies; the library does not authenticate anyone, and anyone who can edit the queue or policy files can change them. When `proposed_by` is given, self-approval is refused, but if it is left out, the library cannot tell who proposed the rule. Name matching is textual, so `alice` and `alice@example.com` count as different people.
 
 ## Project layout
 
@@ -419,7 +721,9 @@ Other current limits: policies are plain JSON with no schema beyond the loader's
 src/policy_engine/
   engine.py          Policy and rule validation, evaluation, decision evidence
   task_contract.py   TaskContract and TaskResult (authorized / blocked / review_required)
-  review_queue.py    In-memory queue for review_required tasks
+  review_queue.py    ReviewQueue and ReviewItem: in memory or a JSON file, with review actions
+  policy_update.py   Version bump, rule placement, and new policy files for add-rule
+  _files.py          Atomic JSON writes
   rule_proposal.py   Human-authored proposals that never change the active policy
   universal_contract.py  UniversalTaskContract and DecisionResponse for outside callers
   cli.py             Command-line interface (policy-engine / python -m policy_engine)
@@ -429,7 +733,8 @@ examples/
   review_queue_example.py, rule_proposal_example.py,
   universal_task_contract.json, decision_response_format.json,
   universal_task_contract_example.py
-tests/               unittest tests for the engine, CLI, task contract, review queue, and proposals
+tests/               unittest tests for the engine, CLI, task contract, review queue,
+                     review workflow and review CLI, proposals, and universal contract
 .github/workflows/tests.yml   CI on Python 3.11, 3.12, and 3.13
 ```
 
@@ -443,7 +748,7 @@ The tests use only the standard library (`unittest`). From the project root:
 PYTHONPATH=src python3 -m unittest discover -s tests
 ```
 
-This runs 71 tests (`OK (skipped=1)`; the skipped test checks the installed `policy-engine` console script and is skipped when it is not on `PATH`). CI runs the same suite on Python 3.11, 3.12, and 3.13.
+This runs 107 tests (`OK (skipped=1)`; the skipped test checks the installed `policy-engine` console script and is skipped when it is not on `PATH`). CI runs the same suite on Python 3.11, 3.12, and 3.13.
 
 ## Further reading
 

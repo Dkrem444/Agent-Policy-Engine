@@ -32,10 +32,32 @@ before anyone changes the policy.
    the reviewer, reason, and time. Neither choice changes the active policy.
    If the proposal names who proposed it (`proposed_by`), that person cannot
    approve it, but may reject (withdraw) it. The names are not authenticated.
-5. The proposal remains separate from the active policy. A person must decide
-   whether to add an approved rule to the policy and choose its new version.
+5. The proposal remains separate from the active policy. Adding the rule is a
+   separate, explicit reviewer action (`policy-engine review add-rule` or
+   `ReviewQueue.add_rule()`), which writes a new policy file with a bumped
+   version and leaves the old file unchanged unless overwriting is requested.
 
-## 4. Main risks we are designing against
+## 4. Standalone review workflow
+
+The review loop runs from files with no server or database. `evaluate --queue`
+saves each escalation, with its decision, evidence, and original request, to a
+JSON queue file. For each item a reviewer can:
+
+- **decide** it once (allow or deny this request only; the policy is unchanged),
+- **add a rule** (a new policy file is written and the original request is
+  re-evaluated against it to confirm the rule decides it), or
+- **reject** a pending proposal or dismiss the item.
+
+Every action records the reviewer, reason, and UTC time in the queue file.
+Writes are atomic (temporary file, then `os.replace`), but there is no locking,
+so one command should write a queue file at a time.
+
+Placement and versioning are fixed so that results are predictable: a new rule
+goes just before the rule that currently decides the request (or at the end
+if none does), and adding a rule bumps the minor version (`1.0` → `1.1`).
+A reviewer can override both.
+
+## 5. Main risks we are designing against
 
 - **False sense of safety:** Exact matching only considers the fields supplied
   to the evaluator. Incorrect or incomplete context can still lead to a wrong
@@ -43,6 +65,8 @@ before anyone changes the policy.
 - **Escalation fatigue:** Too many escalations can overwhelm reviewers. Rules
   should cover well-understood cases clearly, while uncertain cases remain
   visible for review—not silently allowed to reduce queue size.
+  `review add-rule` lets a reviewer turn a recurring escalation into a rule,
+  but the rule is narrow by default (the request fields that were checked).
 - **Policy drift:** Rules can become outdated as needs change. Proposals do not
   apply themselves; policy changes should be reviewed, versioned, and tested.
   Decision evidence and policy versions help people understand which rules

@@ -91,6 +91,43 @@ class RuleProposal:
             proposed_by=proposed_by,
         )
 
+    @classmethod
+    def from_dict(cls, data: Any) -> RuleProposal:
+        """Rebuild a proposal, including its review outcome, from ``to_dict()`` output."""
+        if not isinstance(data, Mapping):
+            raise ValueError("Proposal data must be a JSON object.")
+        try:
+            proposal = cls(
+                original_decision=data["original_decision"],
+                conditions=data["conditions"],
+                proposed_effect=data["proposed_effect"],
+                reason=data["reason"],
+                proposed_by=data.get("proposed_by"),
+            )
+        except KeyError as error:
+            raise ValueError(f"Proposal data is missing {error}.") from None
+        except TypeError as error:
+            raise ValueError(str(error)) from None
+        status = data.get("status", "pending")
+        review = data.get("review")
+        if status == "pending":
+            if review is not None:
+                raise ValueError("A pending proposal must not have a review.")
+            return proposal
+        if status not in ("approved", "rejected"):
+            raise ValueError("Proposal 'status' must be 'pending', 'approved', or 'rejected'.")
+        if not isinstance(review, Mapping):
+            raise ValueError(f"An {status} proposal must include its review.")
+        for key in ("reviewer", "reason", "reviewed_at"):
+            value = review.get(key)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"Proposal review '{key}' must be a non-empty string.")
+        proposal.status = status
+        proposal.reviewer = review["reviewer"]
+        proposal.review_reason = review["reason"]
+        proposal.reviewed_at = review["reviewed_at"]
+        return proposal
+
     def approve(self, reviewer: str, reason: str) -> None:
         """Record an approval. This does not change any policy."""
         self._record_review("approved", reviewer, reason)
@@ -100,6 +137,14 @@ class RuleProposal:
         self._record_review("rejected", reviewer, reason)
 
     def _record_review(self, status: ProposalStatus, reviewer: str, reason: str) -> None:
+        self._check_review(status, reviewer, reason)
+        self.status = status
+        self.reviewer = reviewer.strip()
+        self.review_reason = reason.strip()
+        self.reviewed_at = datetime.now(timezone.utc).isoformat()
+
+    def _check_review(self, status: ProposalStatus, reviewer: str, reason: str) -> None:
+        """Raise ValueError if this review would be refused; change nothing."""
         if self.status != "pending":
             raise ValueError(
                 f"Proposal is already {self.status}; only a pending proposal can be reviewed."
@@ -116,10 +161,6 @@ class RuleProposal:
             == " ".join(self.proposed_by.split()).casefold()
         ):
             raise ValueError("A proposal cannot be approved by the person who proposed it.")
-        self.status = status
-        self.reviewer = reviewer.strip()
-        self.review_reason = reason.strip()
-        self.reviewed_at = datetime.now(timezone.utc).isoformat()
 
     def to_policy_rule(self, rule_id: str) -> dict[str, Any]:
         """Return an approved proposal as a policy rule for a person to add by hand.

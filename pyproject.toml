@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "policy-engine"
-version = "0.1.0"
+version = "0.2.0"
 description = "A small, zero-dependency, fail-closed three-state (allow/deny/escalate) policy engine for AI agent actions, with evidence on every decision."
 readme = "README.md"
 requires-python = ">=3.11"

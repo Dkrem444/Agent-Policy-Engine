@@ -46,10 +46,14 @@ class ReviewCliTests(unittest.TestCase):
             capture_output=True, text=True, env=env, cwd=self.dir,
         )
 
-    def ok(self, *args: str) -> dict:
+    def ok(self, *args: str, warns: bool = False) -> dict:
         result = self.run_cli(*args)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stderr, "")
+        if warns:
+            # add-rule warns on stderr when the rule leaves out a request field.
+            self.assertTrue(result.stderr.startswith("Warning: this rule will "), result.stderr)
+        else:
+            self.assertEqual(result.stderr, "")
         return json.loads(result.stdout)
 
     def fails(self, *args: str, message: str = "") -> str:
@@ -98,7 +102,7 @@ class ReviewCliTests(unittest.TestCase):
             "--policy", "policy.json", "--outcome", "allow",
             "--when", json.dumps({"user.role": "guest", "action": "read", "document.classification": "public"}),
             "--reviewer", "dana", "--reason", "Guests may read public documents.",
-            "--rule-reason", "guest_can_read_public",
+            "--rule-reason", "guest_can_read_public", warns=True,
         )
         self.assertEqual(result["status"], "rule_added")
         resolution = result["resolution"]
@@ -156,7 +160,7 @@ class ReviewCliTests(unittest.TestCase):
                 "--when", json.dumps({"user.role": "guest", "action": "read", "document.classification": "public"}),
                 "--proposed-by", "pat", "--reason", "guest_public_read")
         added = self.ok("review", "add-rule", "esc-1", "--queue", "review.json", "--policy", "policy.json",
-                        "--reviewer", "lee", "--reason", "Narrow enough.")
+                        "--reviewer", "lee", "--reason", "Narrow enough.", warns=True)
         self.assertEqual(added["status"], "rule_added")
         self.assertEqual(added["proposal"]["review"]["reviewer"], "lee")
         shown = self.ok("review", "show", "esc-1", "--queue", "review.json")

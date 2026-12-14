@@ -46,10 +46,13 @@ and the decision response format, then adapt a request for evaluation.
 - `examples/task_contract_example.py` — demonstrates evaluating one task.
 - `examples/agent_action_example.py` — demonstrates an agent proceeding after
   authorization or routing an escalated task to review.
-- `examples/universal_task_contract.json` — sample request fields and expected
-  decision response format.
-- `examples/universal_task_contract_example.py` — dataclasses and a runnable
-  example that evaluates the universal request.
+- `src/policy_engine/universal_contract.py` — `UniversalTaskContract` and
+  `DecisionResponse`, a portable request and response shape for outside callers.
+- `examples/universal_task_contract.json` — sample universal request.
+- `examples/decision_response_format.json` — description of the decision
+  response fields.
+- `examples/universal_task_contract_example.py` — loads the universal request
+  through the package and prints the decision response.
 - `examples/review_queue_example.py` — demonstrates escalating and queuing a
   task for review.
 - `examples/rule_proposal_example.py` — demonstrates rejecting one proposal and
@@ -59,6 +62,8 @@ and the decision response format, then adapt a request for evaluation.
 - `tests/test_task_contract.py` — task evaluation and status tests.
 - `tests/test_review_queue.py` — review queue behavior tests.
 - `tests/test_rule_proposal.py` — proposal creation, validation, and review tests.
+- `tests/test_universal_contract.py` — universal request loading, adaptation,
+  and response tests.
 - `pyproject.toml` — package metadata, Python requirement, and console command.
 - `README.md` — project overview and instructions for running the examples.
 - `DESIGN_NOTES.md` — system boundaries, escalation rationale, review loop, and

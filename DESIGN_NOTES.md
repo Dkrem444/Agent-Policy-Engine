@@ -30,6 +30,8 @@ before anyone changes the policy.
    a reason. The proposal keeps a reference to the original decision.
 4. A reviewer approves or rejects the proposal once, and the proposal records
    the reviewer, reason, and time. Neither choice changes the active policy.
+   If the proposal names who proposed it (`proposed_by`), that person cannot
+   approve it, but may reject (withdraw) it. The names are not authenticated.
 5. The proposal remains separate from the active policy. A person must decide
    whether to add an approved rule to the policy and choose its new version.
 

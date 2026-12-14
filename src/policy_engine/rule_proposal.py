@@ -28,6 +28,8 @@ class RuleProposal:
     conditions: Mapping[str, Any]
     proposed_effect: Outcome
     reason: str
+    # Optional, so proposals written before this field existed still work.
+    proposed_by: str | None = None
     # Review state can only be set through approve() and reject().
     status: ProposalStatus = field(default="pending", init=False)
     reviewer: str | None = field(default=None, init=False)
@@ -35,6 +37,10 @@ class RuleProposal:
     reviewed_at: str | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
+        if self.proposed_by is not None:
+            if not isinstance(self.proposed_by, str) or not self.proposed_by.strip():
+                raise ValueError("Proposal 'proposed_by' must be a non-empty string when given.")
+            self.proposed_by = self.proposed_by.strip()
         if not isinstance(self.original_decision, Mapping):
             raise TypeError("Original decision must be a mapping.")
         if not {"task_id", "decision"}.issubset(self.original_decision):
@@ -66,8 +72,13 @@ class RuleProposal:
         conditions: Mapping[str, Any],
         proposed_effect: Outcome,
         reason: str,
+        proposed_by: str | None = None,
     ) -> RuleProposal:
-        """Create a proposal from a task queued for human review."""
+        """Create a proposal from a task queued for human review.
+
+        ``proposed_by`` names the person suggesting the rule. When it is given,
+        that person cannot approve their own proposal.
+        """
         if not isinstance(item, TaskResult):
             raise TypeError("RuleProposal requires a TaskResult from the review queue.")
         if item.status != "review_required":
@@ -77,6 +88,7 @@ class RuleProposal:
             conditions=dict(conditions),
             proposed_effect=proposed_effect,
             reason=reason,
+            proposed_by=proposed_by,
         )
 
     def approve(self, reviewer: str, reason: str) -> None:
@@ -96,6 +108,14 @@ class RuleProposal:
             raise ValueError("Reviewer must be a non-empty string.")
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("Review reason must be a non-empty string.")
+        # A proposer may withdraw their own proposal, but may not approve it.
+        if (
+            status == "approved"
+            and self.proposed_by is not None
+            and " ".join(reviewer.split()).casefold()
+            == " ".join(self.proposed_by.split()).casefold()
+        ):
+            raise ValueError("A proposal cannot be approved by the person who proposed it.")
         self.status = status
         self.reviewer = reviewer.strip()
         self.review_reason = reason.strip()
@@ -132,6 +152,7 @@ class RuleProposal:
             "conditions": dict(self.conditions),
             "proposed_effect": self.proposed_effect,
             "reason": self.reason,
+            "proposed_by": self.proposed_by,
             "status": self.status,
             "review": review,
         }

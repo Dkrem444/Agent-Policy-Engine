@@ -16,15 +16,5 @@
       "role": "reader",
       "suspended": false
     }
-  },
-  "expected_decision_response_format": {
-    "task_id": "string",
-    "status": ["authorized", "blocked", "review_required"],
-    "decision": ["allow", "deny", "escalate"],
-    "reason": "string",
-    "matched_rule_ids": ["string"],
-    "policy_version": "string",
-    "policy": "string",
-    "evidence": "object"
   }
 }

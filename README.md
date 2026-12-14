@@ -125,9 +125,9 @@ flowchart LR
 - **First match wins.** Rules are checked in order, and the first rule whose conditions all hold decides. Rule order is part of the policy, so a stricter rule can sit ahead of a broader one.
 - **Fail-closed on no match.** If no rule matches, the result is `escalate` with reason `no_matching_rule` and an empty `matched_rule_ids` list. An uncovered case is never allowed by default.
 - **Evidence on every decision.** Each decision records `outcome`, `reason`, `matched_rule_ids`, `policy_version`, the policy name, and `evidence`: the rules checked up to and including the deciding rule, with each condition's expected and actual values.
-- **TaskContract** wraps a task ID, an action, and its details, evaluates them, and maps the outcome to a status: `allow` → `authorized`, `deny` → `blocked`, `escalate` → `review_required`. [`examples/universal_task_contract.json`](examples/universal_task_contract.json) shows a portable request and response shape for outside callers, adapted to `TaskContract` by [`examples/universal_task_contract_example.py`](examples/universal_task_contract_example.py).
+- **TaskContract** wraps a task ID, an action, and its details, evaluates them, and maps the outcome to a status: `allow` → `authorized`, `deny` → `blocked`, `escalate` → `review_required`. [`UniversalTaskContract`](#universal-task-contract) is a portable request shape for outside callers, adapted to `TaskContract`.
 - **ReviewQueue** is an in-memory, arrival-ordered queue. It accepts only results with status `review_required` and rejects anything else.
-- **RuleProposal** records a human's suggested rule from a queued review item: the original decision, conditions, a proposed effect, and a reason. It can only be created from a `review_required` result. A reviewer approves or rejects it once with `approve()` or `reject()`, which record the reviewer, reason, and time. Neither call changes the active policy; an approved rule is added by a person editing the policy file. [`examples/rule_proposal_example.py`](examples/rule_proposal_example.py) shows both.
+- **RuleProposal** records a human's suggested rule from a queued review item: the original decision, conditions, a proposed effect, and a reason. It can only be created from a `review_required` result. A reviewer approves or rejects it once with `approve()` or `reject()`, which record the reviewer, reason, and time. A proposer named in `proposed_by` cannot approve their own proposal. Neither call changes the active policy; an approved rule is added by a person editing the policy file. [`examples/rule_proposal_example.py`](examples/rule_proposal_example.py) shows both.
 
 The engine only evaluates. The calling application decides whether to honor the result; [`examples/agent_action_example.py`](examples/agent_action_example.py) shows an agent that proceeds only when authorized, queues escalated tasks, and stops denied ones.
 
@@ -278,9 +278,9 @@ Full example: `PYTHONPATH=src python3 examples/review_queue_example.py`.
 
 ### RuleProposal
 
-A person reviewing a queued task can record a suggested rule with `RuleProposal.from_review_item()`. It takes a `review_required` result and keeps the original decision, the proposed conditions, a proposed effect (`allow`, `deny`, or `escalate`), and a reason. A new proposal has `status` `"pending"`.
+A person reviewing a queued task can record a suggested rule with `RuleProposal.from_review_item()`. It takes a `review_required` result and keeps the original decision, the proposed conditions, a proposed effect (`allow`, `deny`, or `escalate`), and a reason. A new proposal has `status` `"pending"`. The optional `proposed_by` argument records who suggested the rule.
 
-A reviewer then calls `approve(reviewer, reason)` or `reject(reviewer, reason)`. Either call records the reviewer, the reason, and a UTC timestamp (`reviewed_at`), and sets `status` to `"approved"` or `"rejected"`. Both arguments are required and must be non-empty. A proposal can be reviewed once: a second `approve` or `reject` raises `ValueError`, and so does an empty reviewer or reason, which leaves the proposal pending.
+A reviewer then calls `approve(reviewer, reason)` or `reject(reviewer, reason)`. Either call records the reviewer, the reason, and a UTC timestamp (`reviewed_at`), and sets `status` to `"approved"` or `"rejected"`. Both arguments are required and must be non-empty. A proposal can be reviewed once: a second `approve` or `reject` raises `ValueError`, and so does an empty reviewer or reason, which leaves the proposal pending. If `proposed_by` is set, `approve()` also raises `ValueError` when the reviewer is the same person, compared ignoring case and surrounding or repeated whitespace. The proposer may still `reject()` their own proposal, which withdraws it and cannot put a rule into use. `to_dict()` includes `proposed_by` (`null` when not given).
 
 Reviewing only records a decision. **Approving does not add the rule to any policy**, and nothing reloads the active policy. For an approved proposal, `to_policy_rule(rule_id)` returns the rule as a plain dict in the policy file format, so a person can paste it into the policy file, choose a new policy version, and test it. It raises `ValueError` for a proposal that is not approved. `to_dict()` includes `status` and a `review` object (`null` while pending).
 
@@ -296,14 +296,20 @@ proposal = RuleProposal.from_review_item(
     conditions={"user.role": "guest", "action": "read"},
     proposed_effect="deny",
     reason="Guests have no approved access.",
+    proposed_by="alice",
 )
-print(proposal.status)
+print(proposal.status, "proposed by", proposal.proposed_by)
 
-proposal.approve("alice", "Guests should not read without review.")
+try:
+    proposal.approve("Alice", "Looks fine to me.")
+except ValueError as e:
+    print("self-approval refused:", e)
+
+proposal.approve("bob", "Guests should not read without review.")
 print(proposal.status, proposal.reviewer, "-", proposal.review_reason)
 
 try:
-    proposal.reject("bob", "Changed my mind.")
+    proposal.reject("carol", "Changed my mind.")
 except ValueError as e:
     print("second review refused:", e)
 
@@ -312,8 +318,9 @@ print("active policy rules:", len(policy.rules))
 ```
 
 ```console
-pending
-approved alice - Guests should not read without review.
+pending proposed by alice
+self-approval refused: A proposal cannot be approved by the person who proposed it.
+approved bob - Guests should not read without review.
 second review refused: Proposal is already approved; only a pending proposal can be reviewed.
 {'id': 'deny-guest-reads', 'outcome': 'deny', 'reason': 'Guests have no approved access.', 'when': {'user.role': 'guest', 'action': 'read'}}
 active policy rules: 3
@@ -354,9 +361,31 @@ active policy rules: 3
 }
 ```
 
-### Universal Task Contract example
+### Universal Task Contract
 
-[`examples/universal_task_contract.json`](examples/universal_task_contract.json) shows a portable request format for outside callers, with a request ID, requester identity, action type, action parameters, and context, plus an `expected_decision_response_format` describing the response fields. [`examples/universal_task_contract_example.py`](examples/universal_task_contract_example.py) defines `UniversalTaskContract` and `DecisionResponse` dataclasses, loads the JSON, adapts it to `TaskContract`, and prints the response. These dataclasses live in `examples/`, not in the installed package.
+`UniversalTaskContract` is a portable request format for outside callers, with a request ID, requester identity (an object with an `id`), action type, action parameters, and context. It is part of the package (`policy_engine.universal_contract`). Load it with `from_mapping()`, `from_json()`, or `from_json_file()`, and turn it back into JSON-ready data with `to_dict()`. `to_task_contract()` adapts it to `TaskContract`: context first, then action parameters (which win on a shared key), plus the requester. `DecisionResponse.from_task_result()` wraps the result, and its `to_dict()` has the same fields as `TaskResult`.
+
+Loading rejects unknown fields, so a request must contain only request data. [`examples/universal_task_contract.json`](examples/universal_task_contract.json) is a sample request. The response shape is described separately in [`examples/decision_response_format.json`](examples/decision_response_format.json).
+
+```python
+import json
+from policy_engine import DecisionResponse, Policy, PolicyEngine, UniversalTaskContract
+
+contract = UniversalTaskContract.from_json_file("examples/universal_task_contract.json")
+task = contract.to_task_contract()
+print(task.task_id, task.action, sorted(task.action_details))
+
+engine = PolicyEngine(Policy.from_json_file("examples/sample-policy.json"))
+response = DecisionResponse.from_task_result(task.evaluate(engine))
+print(json.dumps({k: v for k, v in response.to_dict().items() if k != "evidence"}))
+```
+
+```console
+request-001 read ['document', 'requester', 'user']
+{"task_id": "request-001", "status": "review_required", "decision": "escalate", "reason": "restricted_document_needs_review", "matched_rule_ids": ["escalate-restricted-documents"], "policy_version": "1.0", "policy": "sample-access-policy"}
+```
+
+[`examples/universal_task_contract_example.py`](examples/universal_task_contract_example.py) loads the sample request through the package and prints the full response, evidence included:
 
 ```bash
 PYTHONPATH=src python3 examples/universal_task_contract_example.py
@@ -382,7 +411,7 @@ The sample request is for a restricted document, so the response has `"status": 
 | **Escalation fatigue** | Broad policies or noisy inputs can send too many items to review, and reviewers may start approving without reading. | Nothing yet: `ReviewQueue` is in memory with no priorities, deduplication, or persistence. The design position is that uncertain cases stay visible rather than being silently allowed to shrink the queue. |
 | **Policy drift** | Rules go stale as needs change, and rule order affects outcomes. | Every decision records the policy version, and a policy must have a non-empty version. Proposals never apply themselves, and approval or rejection is recorded with the reviewer, reason, and time. There is no policy history or diffing; versioning and testing changes is left to the people maintaining the policy. |
 
-Other current limits: policies are plain JSON with no schema beyond the loader's validation, and the queue and proposals are not persisted, so review records exist only in memory unless the caller saves `to_dict()` output. The reviewer name is a string the caller supplies; the library does not authenticate reviewers or check that the reviewer differs from whoever created the proposal. There is no tool that applies an approved rule: a person adds it to the policy file and sets a new version.
+Other current limits: policies are plain JSON with no schema beyond the loader's validation, and the queue and proposals are not persisted, so review records exist only in memory unless the caller saves `to_dict()` output. The reviewer and `proposed_by` names are strings the caller supplies; the library does not authenticate anyone. When `proposed_by` is given, self-approval is refused, but if it is left out, the library cannot tell who proposed the rule. Name matching is textual, so `alice` and `alice@example.com` count as different people. There is no tool that applies an approved rule: a person adds it to the policy file and sets a new version.
 
 ## Project layout
 
@@ -392,12 +421,14 @@ src/policy_engine/
   task_contract.py   TaskContract and TaskResult (authorized / blocked / review_required)
   review_queue.py    In-memory queue for review_required tasks
   rule_proposal.py   Human-authored proposals that never change the active policy
+  universal_contract.py  UniversalTaskContract and DecisionResponse for outside callers
   cli.py             Command-line interface (policy-engine / python -m policy_engine)
 examples/
   sample-policy.json, document-access.json
   run_examples.py, task_contract_example.py, agent_action_example.py,
   review_queue_example.py, rule_proposal_example.py,
-  universal_task_contract.json, universal_task_contract_example.py
+  universal_task_contract.json, decision_response_format.json,
+  universal_task_contract_example.py
 tests/               unittest tests for the engine, CLI, task contract, review queue, and proposals
 .github/workflows/tests.yml   CI on Python 3.11, 3.12, and 3.13
 ```
@@ -412,7 +443,7 @@ The tests use only the standard library (`unittest`). From the project root:
 PYTHONPATH=src python3 -m unittest discover -s tests
 ```
 
-This runs 54 tests (`OK (skipped=1)`; the skipped test checks the installed `policy-engine` console script and is skipped when it is not on `PATH`). CI runs the same suite on Python 3.11, 3.12, and 3.13.
+This runs 71 tests (`OK (skipped=1)`; the skipped test checks the installed `policy-engine` console script and is skipped when it is not on `PATH`). CI runs the same suite on Python 3.11, 3.12, and 3.13.
 
 ## Further reading
 

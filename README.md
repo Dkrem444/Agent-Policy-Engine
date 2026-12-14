@@ -250,7 +250,7 @@ policy-engine evaluate examples/sample-policy.json \
 }
 ```
 
-With `--queue FILE`, an escalated decision is also added to a review queue file and the output gains a `review_item_id` (see [Handling escalations](#handling-escalations)). The CLI exits `0` when it produces a decision, whatever the outcome, and `2` on an input error such as malformed JSON, a non-object context, or a missing or invalid policy file:
+With `--queue FILE`, an escalated decision is also added to a review queue file and the output gains a `review_item_id` and a `review_item_repeat_count` (see [Handling escalations](#handling-escalations)). The CLI exits `0` when it produces a decision, whatever the outcome, and `2` on an input error such as malformed JSON, a non-object context, or a missing or invalid policy file:
 
 ```console
 $ policy-engine evaluate examples/sample-policy.json --context '{bad'
@@ -317,7 +317,7 @@ Tasks in ReviewQueue: 1
 
 ### ReviewQueue
 
-`ReviewQueue` holds evaluated tasks that need a person. It accepts only `TaskResult` items with status `review_required` and raises `ValueError` for any other status. It keeps tasks in the order they were added and exposes them as `queue.tasks`. By default it lives in memory; `save(path)` and `ReviewQueue.load(path)` keep it in a JSON file. See [docs/handling-escalations.md](docs/handling-escalations.md) for the file format, locking, and the review commands.
+`ReviewQueue` holds evaluated tasks that need a person. It accepts only `TaskResult` items with status `review_required` and raises `ValueError` for any other status. It keeps tasks in the order they were added and exposes them as `queue.tasks`. Adding the same request again while it is still pending counts a repeat on the existing item (`item.repeat_count`) instead of adding another; pass `group_repeats=False` to turn that off. By default it lives in memory; `save(path)` and `ReviewQueue.load(path)` keep it in a JSON file. See [docs/handling-escalations.md](docs/handling-escalations.md) for the file format, locking, and the review commands.
 
 ```python
 from policy_engine import Policy, PolicyEngine, ReviewQueue, TaskContract
@@ -340,6 +340,8 @@ rejected: Only tasks with status 'review_required' can be queued.
 ```
 
 Full example: `PYTHONPATH=src python3 examples/review_queue_example.py`.
+
+Repeats are matched on the request `context` you pass plus the decision (policy name and version, outcome, reason, matched rules), so keep per-attempt values such as a request ID out of the context; pass them as the task's `task_id` instead.
 
 Saved to a file, each queued item gets a stable ID, and review actions are recorded on it. Pass the request's `context` when adding, so a rule added later can be checked against the original request:
 
@@ -488,18 +490,20 @@ The sample request is for a restricted document, so the response has `"status": 
 
 The engine works on its own from files: no server, database, or app. In three steps:
 
-1. **Collect.** Run `evaluate` with `--queue review.json`. Every escalated request is saved to the queue file with its decision, evidence, and original request, under a stable ID such as `esc-1`.
+1. **Collect.** Run `evaluate` with `--queue review.json`. Every escalated request is saved to the queue file with its decision, evidence, and original request, under a stable ID such as `esc-1`. An identical request that is already waiting is counted on that item instead of being added again.
 2. **Look.** Run `review list --queue review.json` to see what is waiting and why.
 3. **Act.** For each item, either `review decide` it (allow or deny this one request), `review add-rule` (approve a rule and write a new versioned policy file, leaving the old one unchanged), or `review reject` it.
 
 | Command | What it does |
 | --- | --- |
-| `review list --queue FILE [--all]` | Pending items (or all items) with the reason, matched rule, and the request fields the policy checked. |
+| `review list --queue FILE [--all]` | Pending items (or all items) with the reason, matched rule, and the request fields the policy checked, and how many times it was asked. |
 | `review show ID --queue FILE` | One item in full: decision, evidence, original request, proposals, and resolution. |
 | `review decide ID --queue FILE --allow\|--deny --reviewer NAME --reason TEXT` | Allow or deny **this one request**. The policy does not change. |
 | `review add-rule ID --queue FILE --policy POLICY --outcome allow\|deny\|escalate [--when JSON] --reviewer NAME --reason TEXT` | Approve a rule for this kind of request and write it to a **new** policy file. Options: `--rule-id`, `--rule-reason`, `--position N`, `--new-version V`, `--out PATH`, `--overwrite`, `--proposed-by NAME`. |
 | `review propose ID --queue FILE --outcome ... [--when JSON] --proposed-by NAME --reason TEXT` | Optional: record a rule for someone else to approve (`add-rule`) or reject. |
 | `review reject ID --queue FILE --reviewer NAME --reason TEXT` | Reject the item's pending proposal (the item stays open), or, if there is none, dismiss the item: it is closed with no decision and is never treated as allowed. |
+
+**Repeated requests are grouped.** If an agent retries the same request, or you run it again, and an identical one is still waiting, `evaluate --queue` does not add a second item. It keeps the one item and counts: `review list` shows "asked 3 times, last seen ...". One decision on the item covers all of those repeats. Once an item has been decided, given a rule, or dismissed, the next identical request starts a fresh item. Requests that differ in any detail stay separate. Add `--no-group` to always get a new item.
 
 **Working alone?** You can approve your own rules. Run `review add-rule` with just `--reviewer`, and the rule is written in one step. The self-approval check only applies when you opt into a two-person process, where one person records a rule with `review propose --proposed-by` and someone else must approve it.
 

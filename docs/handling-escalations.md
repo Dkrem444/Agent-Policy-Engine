@@ -2,18 +2,47 @@
 
 [Back to the README](../README.md)
 
-The engine works on its own from files: no server, database, or app. `evaluate --queue` records each escalation in a review queue file, and a person handles each item with the `policy-engine review` commands:
+The engine works on its own from files: no server, database, or app. `evaluate --queue FILE [--task-id ID] [--no-group]` records each escalation in a review queue file, and a person handles each item with the `policy-engine review` commands:
 
 | Command | What it does |
 | --- | --- |
-| `review list --queue FILE [--all]` | Pending items (or all items) with the reason, matched rule, and the request fields the policy checked. |
-| `review show ID --queue FILE` | One item in full: decision, evidence, original request, proposals, and resolution. |
+| `review list --queue FILE [--all]` | Pending items (or all items) with the reason, matched rule, the request fields the policy checked, and how often it was asked (`repeat_count`, `last_seen_at`, and a readable `seen` line such as `asked 3 times, last seen ...`). |
+| `review show ID --queue FILE` | One item in full: decision, evidence, original request, proposals, resolution, and the same repeat count and `seen` line. |
 | `review decide ID --queue FILE --allow\|--deny --reviewer NAME --reason TEXT` | Allow or deny **this one request**. The policy does not change. |
 | `review add-rule ID --queue FILE --policy POLICY --outcome allow\|deny\|escalate [--when JSON] --reviewer NAME --reason TEXT` | Approve a rule for this kind of request and write it to a **new** policy file. Options: `--rule-id`, `--rule-reason`, `--position N`, `--new-version V`, `--out PATH`, `--overwrite`, `--proposed-by NAME`. |
 | `review propose ID --queue FILE --outcome ... [--when JSON] --proposed-by NAME --reason TEXT` | Optional: record a rule for someone else to approve (`add-rule`) or reject. |
 | `review reject ID --queue FILE --reviewer NAME --reason TEXT` | Reject the item's pending proposal (the item stays open), or, if there is none, dismiss the item: it is closed with no decision and is never treated as allowed. |
 
 Every action records the reviewer, the reason, and a UTC timestamp in the queue file. Nothing is applied automatically: a policy only changes when a reviewer runs `add-rule`, and even then the result is a new file. The agent keeps using the old policy until someone points it at the new one. All commands print JSON and exit `0` on success and `2` on an input error, such as an unknown item ID, an item that is already handled, an invalid policy, or an empty `when`; nothing is written when a command fails.
+
+## Repeated requests
+
+An agent that retries, or a script you run again, often sends the same request more than once. Instead of a pile of identical items, the queue keeps **one pending item and counts the repeats**.
+
+```console
+$ policy-engine evaluate policy.json --queue review.json --task-id retry-2 --context '{...same request...}' > /dev/null
+Note: identical to pending item esc-1, so no new item was created (asked 2 times, last seen 2026-12-14T06:57:33.303482+00:00).
+```
+
+The decision is printed as usual, with `"review_item_id": "esc-1"` and `"review_item_repeat_count": 2` added (the count is `null` for a request that is not escalated). The note goes to stderr, so stdout stays plain JSON.
+
+**What counts as the same request.** Two escalations are the same when the canonical JSON (keys sorted, so key order never matters) of all of these match:
+
+- the original request `context` (every field and value; `false` and `0` are different),
+- the policy name and policy version,
+- the outcome, reason, and matched rule IDs.
+
+The task ID, the evidence (which follows from the context and policy), and the policy file path are not part of the key. A request that differs in any field, or was escalated under a different policy version, is a separate item. An item stored without a context is never merged, in either direction. In Python, put per-attempt values such as a request ID in the task's `task_id`, not in the context; anything in the context makes requests differ.
+
+**What gets updated.** On a repeat, the existing item keeps its ID, its first `task`, and its `created_at`. Only `repeat_count` goes up by one, `last_seen_at` becomes the current UTC time, and `last_task_id` becomes the newest task's ID. If several pending items match (for example from an older file or from `--no-group`), the oldest one is used.
+
+**Only pending items are merged into.** Once an item is `decided`, `rule_added`, or `dismissed`, it is a finished record and is never changed by a later request. The next identical request starts a new pending item with a new ID. That is deliberate: a decision is about the requests that were waiting when the person looked, so it should not silently approve or block a request that arrives later, and the history shows a person later saw the request again. A pending item that has a rule proposal waiting still counts repeats.
+
+**One decision covers all repeats.** It is one item, so `review decide`, `review add-rule`, or `review reject` on it answers all of its repeats at once.
+
+**Turning it off.** `evaluate --queue ... --no-group` or `queue.add(..., group_repeats=False)` always creates a new item.
+
+The merge happens inside the same lock as every other queue change (see below), so repeats from several processes at once are all counted and none is lost.
 
 ## Walkthrough
 
@@ -37,7 +66,8 @@ $ policy-engine evaluate policy.json --queue review.json --task-id guest-read \
   "policy_version": "1.0",
   "policy": "sample-access-policy",
   "evidence": { "evaluated_rules": [ ... 3 rules, trimmed here ... ] },
-  "review_item_id": "esc-1"
+  "review_item_id": "esc-1",
+  "review_item_repeat_count": 1
 }
 ```
 
@@ -53,7 +83,8 @@ $ policy-engine evaluate policy.json --queue review.json --task-id restricted-re
   "policy_version": "1.0",
   "policy": "sample-access-policy",
   "evidence": { "evaluated_rules": [ ... 2 rules, trimmed here ... ] },
-  "review_item_id": "esc-2"
+  "review_item_id": "esc-2",
+  "review_item_repeat_count": 1
 }
 ```
 
@@ -67,7 +98,8 @@ $ policy-engine evaluate policy.json --queue review.json --task-id reader-delete
   "policy_version": "1.0",
   "policy": "sample-access-policy",
   "evidence": { "evaluated_rules": [ ... 3 rules, trimmed here ... ] },
-  "review_item_id": "esc-3"
+  "review_item_id": "esc-3",
+  "review_item_repeat_count": 1
 }
 ```
 
@@ -82,6 +114,10 @@ $ policy-engine review list --queue review.json
       "status": "pending",
       "created_at": "2026-12-14T03:43:49.670870+00:00",
       "task_id": "guest-read",
+      "repeat_count": 1,
+      "last_seen_at": "2026-12-14T03:43:49.670870+00:00",
+      "last_task_id": "guest-read",
+      "seen": "asked 1 time, last seen 2026-12-14T03:43:49.670870+00:00",
       "reason": "no_matching_rule",
       "matched_rule_ids": [],
       "policy": "sample-access-policy",
@@ -100,6 +136,10 @@ $ policy-engine review list --queue review.json
       "status": "pending",
       "created_at": "2026-12-14T03:43:49.726963+00:00",
       "task_id": "restricted-read",
+      "repeat_count": 1,
+      "last_seen_at": "2026-12-14T03:43:49.726963+00:00",
+      "last_task_id": "restricted-read",
+      "seen": "asked 1 time, last seen 2026-12-14T03:43:49.726963+00:00",
       "reason": "restricted_document_needs_review",
       "matched_rule_ids": [
         "escalate-restricted-documents"
@@ -118,6 +158,10 @@ $ policy-engine review list --queue review.json
       "status": "pending",
       "created_at": "2026-12-14T03:43:49.785290+00:00",
       "task_id": "reader-delete",
+      "repeat_count": 1,
+      "last_seen_at": "2026-12-14T03:43:49.785290+00:00",
+      "last_task_id": "reader-delete",
+      "seen": "asked 1 time, last seen 2026-12-14T03:43:49.785290+00:00",
       "reason": "no_matching_rule",
       "matched_rule_ids": [],
       "policy": "sample-access-policy",
@@ -291,6 +335,6 @@ policy-engine: Timed out after 1s waiting for the review queue lock 'review.json
 
 ## The review queue file
 
-`review.json` is plain JSON: `format` (`"policy-engine-review-queue"`), `format_version` (`1`), `next_id`, and `items`. Each item has `id`, `created_at`, `status` (`pending`, `decided`, `rule_added`, or `dismissed`), `task` (the decision with its evidence), `context` (the original request), `policy_file` (as given to `evaluate`), `proposals`, and `resolution` (who did what, when, and why). Item IDs are never reused. Every save writes a temporary file in the same folder and moves it into place with `os.replace`, so a crash never leaves a half-written file. Concurrent commands are serialized by the lock described above.
+`review.json` is plain JSON: `format` (`"policy-engine-review-queue"`), `format_version` (`1`), `next_id`, and `items`. Each item has `id`, `created_at`, `status` (`pending`, `decided`, `rule_added`, or `dismissed`), `task` (the decision with its evidence), `context` (the original request), `policy_file` (as given to `evaluate`), `proposals`, and `resolution` (who did what, when, and why), plus `repeat_count` (how many identical requests the item stands for, starting at 1), `last_seen_at` (UTC time of the latest one), and `last_task_id`. Queue files written before these fields existed still load: the count defaults to 1, `last_seen_at` to `created_at`, and `last_task_id` to the item's task ID. `review list` and `review show` add a read-only `seen` text that is not saved in the file. Item IDs are never reused. Every save writes a temporary file in the same folder and moves it into place with `os.replace`, so a crash never leaves a half-written file. Concurrent commands are serialized by the lock described above.
 
 The same actions are available in Python on `ReviewQueue`: `decide()`, `propose()`, `add_rule()`, and `reject()`, plus `save()` and `ReviewQueue.load()`.

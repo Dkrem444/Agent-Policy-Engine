@@ -37,6 +37,7 @@ class GuardResult:
     outcome: str  # "ran", "tool_error", "blocked", or "queued"
     message: str  # what the agent is told
     review_id: str | None = None
+    repeat_count: int = 1  # above 1: an identical request was already waiting
 
     @property
     def rule(self) -> str:
@@ -111,8 +112,14 @@ class Guard:
         )
         with ReviewQueue.locked(self.queue_path, missing_ok=True) as queue:
             item = queue.add(task, context=request, policy_file=self.policy_file)
+        queued = f"queued as {item.item_id}"
+        if item.repeat_count > 1:
+            queued = f"already queued as {item.item_id} (asked {item.repeat_count} times)"
         message = (
             f"PENDING REVIEW: this action needs a person's approval ({decision.reason}). "
-            f"It was queued as {item.item_id}. It has NOT been done; skip it and continue."
+            f"It was {queued}. It has NOT been done; skip it and continue."
         )
-        return GuardResult(tool, args, decision, "queued", message, review_id=item.item_id)
+        return GuardResult(
+            tool, args, decision, "queued", message,
+            review_id=item.item_id, repeat_count=item.repeat_count,
+        )

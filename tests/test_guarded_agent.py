@@ -117,6 +117,15 @@ class GuardTests(NetworkBlockedTestCase):
         self.assertEqual(item.context["agent"], {"id": "cleanup-agent"})
         self.assertEqual(item.task.matched_rule_ids, ("escalate-delete-file",))
 
+    def test_guard_tells_the_agent_when_a_call_is_already_waiting(self) -> None:
+        first = self.guard.call("delete_file", {"path": "project/old-report.tmp"})
+        second = self.guard.call("delete_file", {"path": "project/old-report.tmp"})
+        self.assertEqual((first.review_id, first.repeat_count), ("esc-1", 1))
+        self.assertIn("queued as esc-1.", first.message)
+        self.assertEqual((second.review_id, second.repeat_count), ("esc-1", 2))
+        self.assertIn("already queued as esc-1 (asked 2 times)", second.message)
+        self.assertEqual(len(self.queue_items()), 1)
+
     def test_unknown_tool_escalates_fail_closed(self) -> None:
         result = self.guard.call("run_shell", {"command": "rm -rf project"})
         self.assertEqual(result.decision.outcome, "escalate")
@@ -257,6 +266,16 @@ class ScriptedRunTests(NetworkBlockedTestCase):
         queue = ReviewQueue.load(self.workdir / "review.json")
         self.assertEqual([item.item_id for item in queue.items], ["esc-1", "esc-2", "esc-3"])
         self.assertTrue(all(item.status == "pending" for item in queue.items))
+
+    def test_running_twice_groups_the_same_calls(self) -> None:
+        self.run_main("--workdir", str(self.workdir))
+        code, out, _ = self.run_main("--workdir", str(self.workdir))
+        self.assertEqual(code, 0)
+        self.assertIn("already waiting as esc-1 (asked 2 times)", out)
+        self.assertIn("8 tool calls -> 4 allowed, 1 denied, 3 escalated", out)
+        queue = ReviewQueue.load(self.workdir / "review.json")
+        self.assertEqual([item.item_id for item in queue.items], ["esc-1", "esc-2", "esc-3"])
+        self.assertEqual([item.repeat_count for item in queue.items], [2, 2, 2])
 
     def test_review_then_apply_approved(self) -> None:
         self.run_main("--workdir", str(self.workdir))
